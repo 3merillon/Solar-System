@@ -1,11 +1,38 @@
 import assert from 'node:assert/strict';
 import {headless} from './Headless.mjs';
 import {ready,runFrames,capture} from './Explorer-Test-Lib.mjs';
-import {mkdir,writeFile,readFile} from 'node:fs/promises';
+import {mkdir,writeFile} from 'node:fs/promises';
 import {resolve} from 'node:path';
 const dir=resolve(process.argv[2]||'evidence/local/water-interface');await mkdir(dir,{recursive:true});
-const b=await headless(dir),report={browser:b.version,cases:[],manifest:JSON.parse((await readFile('web/pkg/explorer-manifest.json','utf8')).replace(/^\uFEFF/,''))};
+const base=(process.argv[3]||'http://127.0.0.1:5198').replace(/\/$/,''),manifest=await fetch(base+'/pkg/explorer-manifest.json');
+if(!manifest.ok)throw Error('Served renderer manifest unavailable: '+manifest.status);
+const report={cases:[],manifest:await manifest.json()},b=await headless(dir);report.browser=b.version;
 const W=960,H=540,dot=(a,b)=>a.reduce((s,v,i)=>s+v*b[i],0),norm=a=>a.map(x=>x/Math.hypot(...a)),cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+// Hold the chart still across both foam buffer parities. A disabled chart clears each
+// old foam buffer once and leaves the wave cache alone. Its first enabled frame must
+// regenerate every wave level with the new amplitude, including the fine near field.
+async function checkWaterScheduling(){
+ const audit=async()=>JSON.parse(await b.evaluate('solarExplorer.engine.audit_water()'));
+ // Both reference and restored charts must originate at THIS eye. The existing
+ // chart can still use its pre-rebase centre inside the 32 m recenter threshold.
+ await b.evaluate('solarExplorer.configure({water:false,wave_speed:0,wave_height:1})');await runFrames(b,3);
+ await b.evaluate('solarExplorer.configure({water:true})');await runFrames(b,3);
+ const active=await audit();await runFrames(b,2);const held=await audit();
+ assert.deepEqual(held.wave_cache.levels,active.wave_cache.levels,'a stationary frozen wave field must be repeatable');
+ assert.ok(active.foam_peak>0&&active.wave_cache.levels.every(l=>l.populated>.99),'the active fixture must contain waves and foam');
+ await b.evaluate('solarExplorer.configure({water:false,wave_height:0})');
+ const offFoam=[];
+ for(let i=0;i<3;i++){
+  await runFrames(b,1);const off=await audit();offFoam.push(off.foam_peak);
+  assert.equal(off.nonfinite,0);assert.equal(off.foam_peak,0,'stale foam in a disabled chart');
+  assert.deepEqual(off.wave_cache.levels,active.wave_cache.levels,'the disabled chart must leave the wave cache alone');
+ }
+ await b.evaluate('solarExplorer.configure({water:true})');await runFrames(b,1);const flat=await audit();
+ assert.ok(flat.wave_cache.levels.every(l=>l.populated===0&&l.nonfinite===0),'the first enabled frame must refresh every wave level');
+ await b.evaluate('solarExplorer.configure({wave_height:1})');await runFrames(b,1);const restored=await audit();
+ assert.deepEqual(restored.wave_cache.levels,active.wave_cache.levels,'restoring amplitude must restore the held wave field');
+ return {active_foam_peak:active.foam_peak,disabled_foam_peaks:offFoam,flat_slopes:flat.wave_cache.levels.map(l=>l.mean_slope),restored_slopes:restored.wave_cache.levels.map(l=>l.mean_slope)};
+}
 async function observe(name,flat=false){
  const ocean=await capture(b,resolve(dir,`${name}-ocean.bin`),W,H,'ocean');
  const water=await capture(b,resolve(dir,`${name}-water.bin`),W,H,'water');
@@ -37,7 +64,7 @@ async function observe(name,flat=false){
  console.log(name,{underwater,air,front,back,flatMismatch});return result;
 }
 try{
- await b.send('Emulation.setDeviceMetricsOverride',{width:W,height:H,deviceScaleFactor:1,mobile:false});await b.send('Page.navigate',{url:'http://127.0.0.1:5198/explorer.html?test=1&body=procedural'});await ready(b);
+ await b.send('Emulation.setDeviceMetricsOverride',{width:W,height:H,deviceScaleFactor:1,mobile:false});await b.send('Page.navigate',{url:base+'/explorer.html?test=1&body=procedural'});await ready(b);
  await b.evaluate(`solarExplorer.resize(${W},${H})`);
  if(process.argv.includes('--surface-detail'))await b.evaluate('solarExplorer.configure({surface_detail:true})');
  await b.evaluate(`solarExplorer.engine.profiling(true);solarExplorer.go('ground');window.base=solarExplorer.camera;window.n=base[0].map(v=>v/Math.hypot(...base[0]));window.h=solarExplorer.engine.height(...n);window.t=base[1].map((v,k)=>v-base[0][k]);let d=t.reduce((a,v,k)=>a+v*n[k],0);t=t.map((v,k)=>v-d*n[k]);let l=Math.hypot(...t);t=t.map(v=>v/l);window.r=[t[1]*n[2]-t[2]*n[1],t[2]*n[0]-t[0]*n[2],t[0]*n[1]-t[1]*n[0]];solarExplorer.configure({sea:h+8,clouds:false,wave_height:0});`);
@@ -57,5 +84,6 @@ try{
  await b.evaluate('solarExplorer.engine.audit_rebase(4096,-4096,4096)');await runFrames(b,180);const after=await capture(b,resolve(dir,'rebase-after.png'),W,H);
  let max=0,sum=0,changed=0;for(let i=0;i<before.length;i++){const d=Math.abs(before[i]-after[i]);max=Math.max(max,d);sum+=d;changed+=d>3;}
  report.rebase={max_code:max,mean_code:sum/before.length,over_three_fraction:changed/before.length};assert.ok(report.rebase.mean_code<.3&&report.rebase.over_three_fraction<.01,'water rebase image stability');
- report.passed=true;await writeFile(resolve(dir,'report.json'),JSON.stringify(report,null,2));console.log(report.rebase);
+ report.scheduling=await checkWaterScheduling();
+ report.passed=true;await writeFile(resolve(dir,'report.json'),JSON.stringify(report,null,2));console.log(report.rebase,report.scheduling);
 }finally{await b.close();}

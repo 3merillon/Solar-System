@@ -3,7 +3,7 @@
 // GPU span, the whole-frame timeline (timing.rs marks, which add up to the span), the
 // worker CPU time and the flight report (altitude, speed against the nearest body).
 // --profiling 0 records rAF intervals only: no timestamp queries, the production frame.
-// Usage: node tools/Trace-Flight.mjs --base URL [--scenes a,b] [--seconds 12] [--quality high] [--profiling 1] [--output dir]
+// Usage: node tools/Trace-Flight.mjs --base URL [--tiles replayURL] [--scenes a,b] [--seconds 12] [--quality high] [--profiling 1] [--output dir]
 import {headless} from './Headless.mjs';
 import {ready,runFrames,capture} from './Explorer-Test-Lib.mjs';
 import {mkdir,writeFile} from 'node:fs/promises';
@@ -12,7 +12,7 @@ import {giantShot} from './Giant-Flight.mjs';
 const arg=(k,d)=>{const i=process.argv.indexOf('--'+k);return i<0?d:process.argv[i+1];};
 const dir=arg('output','evidence/local/frame-cost-2026-11-14/flight'),base=arg('base','http://127.0.0.1:5198/'),seconds=+arg('seconds',12);
 const profiling=arg('profiling','1')!=='0',quality=arg('quality','high'),shots=arg('captures','1')!=='0';
-const patch=arg('patch','');
+const patch=arg('patch',''),tiles=arg('tiles','');
 const scenes=arg('scenes','earth-hover,earth-low,earth-mountain,earth-dive,moon-descent,mars-arrival').split(',');
 const q=a=>{a=a.filter(Number.isFinite).sort((x,y)=>x-y);const v=p=>a[Math.max(0,Math.ceil(a.length*p)-1)]??null;return{n:a.length,p50:v(.5),p95:v(.95),p99:v(.99),max:a.at(-1)??null};};
 // Local noon over Europe on a fixed date, clock running at real time afterwards, so every
@@ -61,7 +61,11 @@ try{
  for(const name of scenes){
   const s=setups[name];const started=performance.now();
   const giant=name.startsWith('saturn-')?699:name.startsWith('jupiter-')?599:0;
-  await b.send('Page.navigate',{url:new URL('index.html',base).href+`?test=1&vehicle=0&quality=${quality}`+(giant?`&body=solar&at=${giant}`:'')});await ready(b); // vehicle=0: older snapshots still carry the car; newer builds ignore it
+  const url=new URL('index.html',base);
+  url.search=new URLSearchParams({test:'1',vehicle:'0',quality}); // vehicle=0 supports older snapshots.
+  if(giant){url.searchParams.set('body','solar');url.searchParams.set('at',giant);}
+  if(tiles)url.searchParams.set('tiles',tiles);
+  await b.send('Page.navigate',{url:url.href});await ready(b);
   await b.evaluate(`solarExplorer.resize(1920,1080);solarExplorer.engine.profiling(${profiling});solarExplorer.engine.frame_queue_depth(2)`);
   await runFrames(b,60);if(patch)await b.evaluate(`solarExplorer.configure(${patch})`);await b.evaluate(s.prep);
   // Settle: let the surface and its programs arrive before the clock starts (warm-up is reported separately).

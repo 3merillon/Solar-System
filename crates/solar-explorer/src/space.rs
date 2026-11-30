@@ -222,6 +222,7 @@ struct View {
     tone: [f32; 4],
     eye_sun: [f32; 4],
     starlight: [f32; 4],
+    map_layers: [u32; 4],
 }
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, Default)]
@@ -359,6 +360,8 @@ struct Programs {
     bodies: wgpu::Buffer,
     stars: wgpu::Buffer,
     maps: wgpu::Texture,
+    map_mip: wgpu::RenderPipeline,
+    map_sampler: wgpu::Sampler,
 }
 pub struct SpacePass {
     giant: Option<GiantTarget>,
@@ -374,7 +377,7 @@ pub struct SpacePass {
     /// The body in full detail as its far version, while the two are dissolving: drawn alone, after the rest.
     pub overlay: Option<Body>,
     pub stars_loaded: u32,
-    pub maps_loaded: u32,
+    map_layers: u32,
     pub sky_loaded: bool,
     trail_count: u32,
     /// Whether the eye is near enough to the ring plane for rocks.
@@ -406,7 +409,7 @@ impl SpacePass {
             visible: Vec::new(),
             overlay: None,
             stars_loaded: 0,
-            maps_loaded: 0,
+            map_layers: 0,
             sky_loaded: false,
             trail_count: 0,
             ring_on: false,
@@ -420,6 +423,9 @@ impl SpacePass {
             sky_scale: 0.3,
             daylight: 1.0,
         }
+    }
+    pub fn maps_loaded(&self) -> u32 {
+        self.map_layers.count_ones()
     }
     pub fn enabled(&self) -> bool {
         self.programs.is_some()
@@ -570,7 +576,7 @@ impl SpacePass {
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::COPY_SRC,
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
         let far_clouds = g.device.create_texture(&wgpu::TextureDescriptor {
@@ -840,11 +846,11 @@ impl SpacePass {
             g.device
                 .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some(label),
-                    layout: Some(if fragment == "giant_composite" {
-                        &composite_layout
-                    } else {
-                        &pipeline_layout
-                    }),
+                    layout: match fragment {
+                        "body_map_mip" => None,
+                        "giant_composite" => Some(&composite_layout),
+                        _ => Some(&pipeline_layout),
+                    },
                     vertex: wgpu::VertexState {
                         module: &module,
                         entry_point: Some(vertex),
@@ -1106,8 +1112,13 @@ impl SpacePass {
                 },
             ],
         });
-        // A grey map until a body's own arrives: it says "no map yet" and does not pretend.
-        upload_constant_maps(g, &maps, [150; 4]);
+        let map_mip = pipeline(
+            "body map mip",
+            "sky_vertex",
+            "body_map_mip",
+            &[Some(wgpu::TextureFormat::Rgba8UnormSrgb.into())],
+        );
+        self.map_layers = 0;
         self.programs = Some(Programs {
             giant_layout,
             giant_march,
@@ -1135,6 +1146,8 @@ impl SpacePass {
             bodies,
             stars,
             maps,
+            map_mip,
+            map_sampler: sampler,
         });
     }
     pub fn resize(&mut self, g: &Gpu, width: u32, height: u32) {
@@ -1378,8 +1391,8 @@ impl SpacePass {
         if layer >= MAP_LAYERS || rgba.len() != (MAP_WIDTH * MAP_HEIGHT * 4) as usize {
             return Err("a body map is 1024 x 512 RGBA".into());
         }
-        upload_map(g, &p.maps, layer, rgba);
-        self.maps_loaded += 1;
+        upload_map(g, p, layer, rgba);
+        self.map_layers |= 1 << layer;
         Ok(())
     }
     #[allow(clippy::too_many_arguments)]
@@ -1422,6 +1435,7 @@ impl SpacePass {
         }
         let word = |v: [f32; 3]| [v[0], v[1], v[2], 0.0];
         let mut view = View {
+            map_layers: [self.map_layers, 0, 0, 0],
             right: [right[0], right[1], right[2], jitter[0]],
             up: [up[0], up[1], up[2], jitter[1]],
             forward: [forward[0], forward[1], forward[2], atmosphere_steps as f32],
@@ -1615,159 +1629,84 @@ fn entry(
         count: None,
     }
 }
-fn upload_map(g: &Gpu, maps: &wgpu::Texture, layer: u32, rgba: &[u8]) {
-    let (mut w, mut h) = (MAP_WIDTH, MAP_HEIGHT);
-    let mut level_data = rgba.to_vec();
-    for level in 0..MAP_LEVELS {
-        g.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: maps,
-                mip_level: level,
-                origin: wgpu::Origin3d {
-                    x: 0,
-                    y: 0,
-                    z: layer,
-                },
-                aspect: wgpu::TextureAspect::All,
+/// Upload the observed image once. Each render pass averages a 2x2 footprint in
+/// linear light through the sRGB sampler, then encodes into the next sRGB mip.
+fn upload_map(g: &Gpu, p: &Programs, layer: u32, rgba: &[u8]) {
+    g.queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &p.maps,
+            mip_level: 0,
+            origin: wgpu::Origin3d {
+                x: 0,
+                y: 0,
+                z: layer,
             },
-            &level_data,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(w * 4),
-                rows_per_image: Some(h),
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
-        if level + 1 == MAP_LEVELS {
-            break;
-        }
-        level_data = halved(&level_data, w as usize, h as usize);
-        w /= 2;
-        h /= 2;
-    }
-}
-/// Every layer's mip chain of a constant image, as `upload_map` would build it: each level of a constant image is
-/// constant, and its value is `halved` of four equal texels (the same arithmetic, on a 2 x 2 tile). Building the
-/// placeholder chains texel by texel took 5.2 s of WASM at startup (32 layers, powf per channel; docs/STARTUP.md).
-fn upload_constant_maps(g: &Gpu, maps: &wgpu::Texture, value: [u8; 4]) {
-    let (mut w, mut h) = (MAP_WIDTH, MAP_HEIGHT);
-    let mut texel = value;
+            aspect: wgpu::TextureAspect::All,
+        },
+        rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(MAP_WIDTH * 4),
+            rows_per_image: Some(MAP_HEIGHT),
+        },
+        wgpu::Extent3d {
+            width: MAP_WIDTH,
+            height: MAP_HEIGHT,
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = |level| {
+        p.maps.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            base_array_layer: layer,
+            array_layer_count: Some(1),
+            base_mip_level: level,
+            mip_level_count: Some(1),
+            ..Default::default()
+        })
+    };
+    let layout = p.map_mip.get_bind_group_layout(0);
     let mut encoder = g
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("placeholder body maps"),
+            label: Some("body map levels"),
         });
-    for level in 0..MAP_LEVELS {
-        // Layer 0 from the CPU, the others copied from it on the GPU: the same bytes without 80 MB of uploads.
-        g.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: maps,
-                mip_level: level,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &texel.repeat((w * h) as usize),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(w * 4),
-                rows_per_image: Some(h),
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
-        for layer in 1..MAP_LAYERS {
-            encoder.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: maps,
-                    mip_level: level,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
+    let mut input = view(0);
+    for level in 1..MAP_LEVELS {
+        let output = view(level);
+        let group = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("body map level"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&p.map_sampler),
                 },
-                wgpu::TexelCopyTextureInfo {
-                    texture: maps,
-                    mip_level: level,
-                    origin: wgpu::Origin3d {
-                        x: 0,
-                        y: 0,
-                        z: layer,
+                wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: wgpu::BindingResource::TextureView(&input),
+                },
+            ],
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("body map mip"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &output,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
                     },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-            );
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&p.map_mip);
+            pass.set_bind_group(0, &group, &[]);
+            pass.draw(0..3, 0..1);
         }
-        let next = halved(&texel.repeat(4), 2, 2);
-        texel = [next[0], next[1], next[2], next[3]];
-        w /= 2;
-        h /= 2;
+        input = output;
     }
     g.queue.submit([encoder.finish()]);
-}
-/// Mean of 2 x 2 texels in linear light.
-fn halved(src: &[u8], w: usize, h: usize) -> Vec<u8> {
-    fn linear(v: u8) -> f32 {
-        let v = f32::from(v) / 255.0;
-        if v <= 0.04045 {
-            v / 12.92
-        } else {
-            ((v + 0.055) / 1.055).powf(2.4)
-        }
-    }
-    fn encoded(v: f32) -> u8 {
-        let e = if v <= 0.003_130_8 {
-            v * 12.92
-        } else {
-            1.055 * v.powf(1.0 / 2.4) - 0.055
-        };
-        (e * 255.0 + 0.5) as u8
-    }
-    // A byte has 256 values: the same linear() values from a table, without four powf per channel and texel.
-    let table: [f32; 256] = std::array::from_fn(|v| linear(v as u8));
-    let (nw, nh) = (w / 2, h / 2);
-    let mut out = vec![255u8; nw * nh * 4];
-    for y in 0..nh {
-        for x in 0..nw {
-            for k in 0..3 {
-                let at = |yy: usize, xx: usize| table[src[(yy * w + xx) * 4 + k] as usize];
-                let mean = (at(2 * y, 2 * x)
-                    + at(2 * y, 2 * x + 1)
-                    + at(2 * y + 1, 2 * x)
-                    + at(2 * y + 1, 2 * x + 1))
-                    * 0.25;
-                out[(y * nw + x) * 4 + k] = encoded(mean);
-            }
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn constant_map_levels_match_halving_the_full_image() {
-        for value in [[150u8; 4], [3, 77, 200, 255]] {
-            let (mut w, mut h) = (16usize, 8usize);
-            let mut full = value.repeat(w * h);
-            let mut texel = value;
-            for _ in 0..3 {
-                full = super::halved(&full, w, h);
-                let next = super::halved(&texel.repeat(4), 2, 2);
-                texel = [next[0], next[1], next[2], next[3]];
-                assert!(full.chunks(4).all(|t| t == texel));
-                w /= 2;
-                h /= 2;
-            }
-        }
-    }
 }

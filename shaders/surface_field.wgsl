@@ -8,6 +8,13 @@
 // They differ in the skip threshold (w==0 for mesh, w<=0.001 where the noise cost
 // matters), in keeping the ridge mean, and in what they accumulate.
 struct FieldDetail {height:f32,gradient:vec3<f32>,grain:f32}
+// Wavelengths start at 2^21 m and halve at each band. A wavelength at or
+// below the footprint has zero filter weight. Keep the first nine bands
+// for the ridge mean, even if all of their noise has filtered out.
+fn field_band_count(footprint:f32)->u32{
+ let exponent=i32(bitcast<u32>(max(footprint,0.000001))>>23u)-127;
+ return u32(clamp(21-exponent,9,24));
+}
 // Terraforming edits apply to every evaluation of the canonical field.
 fn field_edits(hi:vec3<f32>,lo:vec3<f32>)->f32{
  var height=0.0;
@@ -17,7 +24,8 @@ fn field_edits(hi:vec3<f32>,lo:vec3<f32>)->f32{
 // Mesh vertices at one level's spacing: gradient in xyz, height in w.
 fn field_mesh(hi:vec3<f32>,lo:vec3<f32>,spacing:f32)->vec4<f32>{
  var h=0.0;var grad=vec3<f32>(0);
- for(var k=0u;k<24u;k++){let b=band(k);let w=filter_weight(b.x,spacing);h+=select(0.0,0.25,b.z>0.0)*b.y*(1.0-w);if w==0.0{continue;}var q=noise_gradient(hi,lo,b.x,bitcast<u32>(f.geo.z)+k);if b.z>0.0{q=vec4<f32>(-sign(q.w)*q.xyz,0.55-abs(q.w));}h+=q.w*b.y*w;grad+=q.xyz*b.y*w;}
+ let count=field_band_count(spacing);
+ for(var k=0u;k<count;k++){let b=band(k);let w=filter_weight(b.x,spacing);h+=select(0.0,0.25,b.z>0.0)*b.y*(1.0-w);if w==0.0{continue;}var q=noise_gradient(hi,lo,b.x,bitcast<u32>(f.geo.z)+k);if b.z>0.0{q=vec4<f32>(-sign(q.w)*q.xyz,0.55-abs(q.w));}h+=q.w*b.y*w;grad+=q.xyz*b.y*w;}
  for(var i=0u;i<u32(f.geo.w);i++){let a=f.edits[2u*i];let b=f.edits[2u*i+1u];let d=(hi-a.xyz)+(lo-b.xyz);let t=max(0.0,1.0-dot(d,d)/(a.w*a.w));h+=b.w*t*t;grad+=-4.0*b.w*t*d/(a.w*a.w);}
  return vec4<f32>(grad,h);
 }
@@ -30,7 +38,8 @@ fn field_unfiltered(hi:vec3<f32>,lo:vec3<f32>)->f32{
 fn field_detail(hi:vec3<f32>,lo:vec3<f32>,footprint:f32)->FieldDetail{
  if field_measured(){let m=measured_field(hi,lo,footprint);return FieldDetail(m.w,m.xyz,0.0);}
  var height=0.0;var gradient=vec3<f32>(0);var grain=0.0;
- for(var k=0u;k<24u;k++){
+ let count=field_band_count(footprint);
+ for(var k=0u;k<count;k++){
   let b=band(k);let w=filter_weight(b.x,footprint);height+=select(0.0,0.25,b.z>0.0)*b.y*(1.0-w);if w<=0.001{continue;}
   let q=noise_gradient(hi,lo,b.x,bitcast<u32>(f.geo.z)+k);
   height+=b.y*w*select(q.w,0.55-abs(q.w),b.z>0.0);gradient+=q.xyz*b.y*w*select(1.0,-sign(q.w),b.z>0.0);if k>=12u{grain+=q.w*w*0.04;}
@@ -43,7 +52,8 @@ fn field_detail(hi:vec3<f32>,lo:vec3<f32>,footprint:f32)->FieldDetail{
 fn field_value(hi:vec3<f32>,lo:vec3<f32>,footprint:f32)->f32{
  if field_measured(){return measured_value(hi,lo,footprint);}
  var height=0.0;
- for(var k=0u;k<24u;k++){
+ let count=field_band_count(footprint);
+ for(var k=0u;k<count;k++){
   let b=band(k);let w=filter_weight(b.x,footprint);height+=select(0.0,0.25,b.z>0.0)*b.y*(1.0-w);if w<=0.001{continue;}
   let q=noise_value(hi,lo,b.x,bitcast<u32>(f.geo.z)+k);
   height+=b.y*w*select(q,0.55-abs(q),b.z>0.0);
@@ -57,7 +67,8 @@ fn field_split(hi:vec3<f32>,lo:vec3<f32>,footprint:f32,live_start:u32)->vec2<f32
  // A measured clipmap caches everything: no receiver re-reads pages per shadow sample.
  if field_measured(){let h=measured_value(hi,lo,footprint);return vec2<f32>(h,h);}
  var full=0.0;var coarse=0.0;
- for(var k=0u;k<24u;k++){
+ let count=field_band_count(footprint);
+ for(var k=0u;k<count;k++){
   let b=band(k);let w=filter_weight(b.x,footprint);let live=k==8u||k>=live_start;
   var h=select(0.0,0.25,b.z>0.0)*b.y*(1.0-w);
   if w>0.001{let q=noise_value(hi,lo,b.x,bitcast<u32>(f.geo.z)+k);h+=b.y*w*select(q,0.55-abs(q),b.z>0.0);}
@@ -71,7 +82,8 @@ fn field_live_bands(hi:vec3<f32>,lo:vec3<f32>,footprint:f32,live_start:u32)->f32
  // live_start 0 asks for the whole field without edits: points no clipmap covers.
  if field_measured(){if live_start==0u{return measured_value(hi,lo,footprint)-field_edits(hi,lo);}return 0.0;}
  var height=0.0;
- for(var k=0u;k<24u;k++){
+ let count=field_band_count(footprint);
+ for(var k=0u;k<count;k++){
   if !(k==8u||k>=live_start){continue;}
   let b=band(k);let w=filter_weight(b.x,footprint);height+=select(0.0,0.25,b.z>0.0)*b.y*(1.0-w);if w<=0.001{continue;}
   let q=noise_value(hi,lo,b.x,bitcast<u32>(f.geo.z)+k);
@@ -79,11 +91,12 @@ fn field_live_bands(hi:vec3<f32>,lo:vec3<f32>,footprint:f32,live_start:u32)->f32
  }
  return height;
 }
-// Foam bed samples: no ridge mean, no skip, gradient in xyz and height in w.
+// Foam bed samples: no ridge mean, gradient in xyz and height in w.
 fn field_bed(hi:vec3<f32>,lo:vec3<f32>,spacing:f32)->vec4<f32>{
  if field_measured(){return measured_field(hi,lo,spacing);}
  var h=0.0;var gradient=vec3<f32>(0);
- for(var k=0u;k<24u;k++){let b=band(k);let w=filter_weight(b.x,spacing);let q=noise_gradient(hi,lo,b.x,bitcast<u32>(f.geo.z)+k);h+=b.y*w*select(q.w,0.55-abs(q.w),b.z>0.0);gradient+=q.xyz*b.y*w*select(1.0,-sign(q.w),b.z>0.0);}
+ let count=field_band_count(spacing);
+ for(var k=0u;k<count;k++){let b=band(k);let w=filter_weight(b.x,spacing);if w==0.0{break;}let q=noise_gradient(hi,lo,b.x,bitcast<u32>(f.geo.z)+k);h+=b.y*w*select(q.w,0.55-abs(q.w),b.z>0.0);gradient+=q.xyz*b.y*w*select(1.0,-sign(q.w),b.z>0.0);}
  for(var i=0u;i<u32(f.geo.w);i++){let a=f.edits[2u*i];let b=f.edits[2u*i+1u];let d=(hi-a.xyz)+(lo-b.xyz);let t=max(0.0,1.0-dot(d,d)/(a.w*a.w));h+=b.w*t*t;gradient+=-4.0*b.w*t*d/(a.w*a.w);}
  return vec4<f32>(gradient,h);
 }
@@ -343,13 +356,38 @@ fn mapped_coverage_at(p:vec3<f32>,level:f32,footprint:f32)->f32{
 fn mapped_ray_coverage(rd:vec3<f32>,ground:f32,hit:f32,bed:WaterLayer)->f32{
  if hit<=0.0{return 0.0;}
  let fp=max(.002,hit*2.0*f.view.w/f.view.y);
- var coverage=mapped_coverage_at(rd*hit,bed.level,fp);
- // A segment inside the signed shoreline distance is all water. For a
- // longer one check its middle before looking through a coarse triangle.
- if coverage>0.0&&hit-ground>max(fp,-bed.sdf){
-  coverage=min(coverage,mapped_coverage_at(rd*((hit+ground)*.5),bed.level,fp));
+ let coverage=mapped_coverage_at(rd*hit,bed.level,fp);
+ let span=hit-ground;
+ if coverage<=0.0||span<=fp{return coverage;}
+ // A coarse triangle above a lake can cut straight across a peninsula. The
+ // first resolved crest can lie on either side of this triangle's ray hit.
+ // Its signed distance proves a stretch of the ray stays inside the lake.
+ // At a bank, compare the ray to the actual DEM so land below it stays visible
+ // through the gap. Only exceptional behind-triangle corrections take this walk.
+ let start=max(0.0,ground-span);
+ if span<max(0.0,-bed.sdf*.75-bed.cell){return coverage;}
+ var t=start;
+ for(var i=0u;i<64u;i++){
+  let p=rd*t;let at=page_pos(f.eye_hi.xyz,f.eye_lo.xyz+f.eye_tail.xyz+p);
+  let owner=water_layer_entry(measured_water_entry(at,fp*.125),at.face,at.g);
+  if owner==0u{return 0.0;}
+  let w=water_layer_at(owner,at);
+  var step=max(fp*.5,w.cell*.5);
+  if w.sdf< -w.cell&&abs(w.level-bed.level)<=max(.25,fp){
+   step=max(step,-w.sdf*.75-w.cell*.5);
+  }else{
+   let height=page_height_read(owner,at.g,at.frac).x;
+   if height>sc_radial_height(p)+.05{return 0.0;}
+   // At grazing incidence a screen pixel can span several bank texels.
+   // Resolve the crest at the same spacing as the DEM we just sampled.
+   step=w.cell*.5;
+  }
+  if t+step>=hit{return coverage;}
+  t+=step;
  }
- return coverage;
+ // An unresolved, very long grazing correction cannot establish visibility
+ // through the first opaque surface. The published water mesh still renders.
+ return 0.0;
 }
 // Quadratic B-spline height in x; chart-unit derivatives in y, z. Same weights as spline().
 fn page_height_read(entry:u32,g:vec2<u32>,frac:vec2<f32>)->vec3<f32>{return page_surface_read(entry,g,frac).xyz;}
@@ -558,9 +596,8 @@ fn measured_albedo_soft_cell(pos:PagePos,entry:u32)->f32{
  let coarse=page_entry(1u,pos.face,u32(soft.y),pos.g);if coarse==0u||coarse==entry{return cell;}
  return mix(page_cell(page_entry_level(coarse)),cell,soft.x);
 }
-fn measured_albedo_cell(hi:vec3<f32>,lo:vec3<f32>,footprint:f32)->f32{
- if footprint>=16.0{return 1e9;}
- let pos=page_pos(hi,lo);let top=f.field.z;let wanted=clamp(log2(f.planet.x/128.0*page_metric(pos.uv)/max(footprint,0.000001)),0.0,top);
+fn measured_albedo_cell(pos:PagePos,footprint:f32)->f32{
+ let top=f.field.z;let wanted=clamp(log2(f.planet.x/128.0*page_metric(pos.uv)/max(footprint,0.000001)),0.0,top);
  let low=floor(wanted);let t=wanted-low;let a=page_entry(1u,pos.face,u32(low),pos.g);if a==0u{return 1e9;}
  let cell=measured_albedo_soft_cell(pos,a);if t<=0.0||low>=top{return cell;}
  let b=page_entry(1u,pos.face,u32(low)+1u,pos.g);if b==a||b==0u{return cell;}
@@ -610,7 +647,7 @@ fn chart_elements(pos:PagePos,shift:u32,seed:u32,density:f32,blade:bool,footprin
   let r=hash(h);let tone=f32(r>>24u)/127.5-1.0;
   let d=x-vec2<f32>(f32(i)+f32((h>>8u)&255u)/255.0,f32(j)+f32((h>>16u)&255u)/255.0);
   if blade{
-   let dir=normalize(vec2<f32>(f32(r&255u)-127.0,f32((r>>8u)&255u)-127.0));
+   let dir=normalize(vec2<f32>(f32(r&255u)-127.5,f32((r>>8u)&255u)-127.5));
    let along=dot(d,dir);let across=d.y*dir.x-d.x*dir.y;let reach=0.7+f32((r>>16u)&255u)/255.0*0.6;
    if abs(along)>=reach{continue;}
    let width=0.08*(1.0-(along/reach)*(along/reach));
@@ -618,12 +655,17 @@ fn chart_elements(pos:PagePos,shift:u32,seed:u32,density:f32,blade:bool,footprin
    let side=clamp(across/max(width,0.001),-1.0,1.0)*0.55;
    out=out*(1.0-cover)+vec4<f32>(1.0,tone,-dir.y*side,dir.x*side)*cover;
   }else{
-   let radius=0.16+f32((r>>16u)&255u)/255.0*0.3;let q=length(d)/radius;let e=aa/radius;if q>=1.4+e{continue;}
-   // The stone, domed for shading, and a contact shadow around it.
-   let shadow=0.45*(1.0-smoothstep(1.0,1.4+e,q));
+   let radius=0.16+f32((r>>16u)&255u)/255.0*0.3;
+   let axis=normalize(vec2<f32>(f32(r&255u)-127.5,f32((r>>8u)&255u)-127.5));
+   let stretch=f32((h>>24u)&255u)/255.0;let along=dot(d,axis);
+   let q=sqrt(dot(d,d)+stretch*along*along)/radius;
+   let e=aa/radius;if q>=1.4+e{continue;}
+   // The elliptical dome's height falls towards its rim. The lighting code subtracts
+   // this gradient from the upward normal, so its outward face lights toward the sun.
+   let shadow=0.26*(1.0-smoothstep(1.0,1.4+e,q));
    out=out*(1.0-shadow)+vec4<f32>(1.0,-1.2,0.0,0.0)*shadow;
    let cover=1.0-smoothstep(1.0-e,1.0+e,q);
-   out=out*(1.0-cover)+vec4<f32>(1.0,tone,d/radius*0.9)*cover;
+   out=out*(1.0-cover)+vec4<f32>(1.0,tone,-(d+axis*(stretch*along))/radius*0.9)*cover;
   }
  }}
  return out*element_fade(shift,footprint,unit);
@@ -671,11 +713,15 @@ fn chart_tangents(face:u32,uv:vec2<f32>)->mat2x3<f32>{
 // the image's own colour until land cover exists: a heuristic, and synthesized content. Each factor has a
 // mean near one, so that filtering the result to the image's cell returns about the image. Only what the
 // image does not resolve and what the pixel can show is added.
-fn measured_surface_albedo(point:vec3<f32>,height:f32,slope:f32,footprint:f32)->vec3<f32>{
- field_material_bump=vec3<f32>(0);let a=surface_address(point);let hi=a.hi;let lo=a.lo;let material=f.field_serial.w!=0u;
- var warped=lo;if material{warped=lo+material_warp(hi,lo,measured_albedo_cell(hi,lo,footprint),footprint);}
- var base=measured_albedo(hi,warped,footprint);
- let pos=page_pos(hi,lo);let steep=1.0-smoothstep(0.72,0.93,slope);
+fn measured_surface_albedo(point:vec3<f32>,a:SurfaceAddress,height:f32,slope:f32,footprint:f32)->vec3<f32>{
+ field_material_bump=vec3<f32>(0);let hi=a.hi;let lo=a.lo;let material=f.field_serial.w!=0u;
+ let pos=page_pos(hi,lo);var image_pos=pos;
+ if material&&footprint<16.0{
+  let warp=material_warp(hi,lo,measured_albedo_cell(pos,footprint),footprint);
+  if any(warp!=vec3<f32>(0)){image_pos=page_pos(hi,lo+warp);}
+ }
+ var base=measured_albedo_at(image_pos,footprint);
+ let steep=1.0-smoothstep(0.72,0.93,slope);
  let sum=max(0.0005,base.r+base.g+base.b);let luma=sum/3.0;let share=base/sum;
  var green=smoothstep(0.35,0.39,share.g)*smoothstep(1.02,1.2,base.g/max(base.b,0.0005));
  var snow=smoothstep(0.32,0.55,luma)*(1.0-smoothstep(0.02,0.07,max(share.r,max(share.g,share.b))-0.3334));
@@ -741,6 +787,12 @@ fn measured_surface_albedo(point:vec3<f32>,height:f32,slope:f32,footprint:f32)->
  let sand=vec3<f32>(0.36,0.31,0.23);let stone=vec3<f32>(0.20,0.19,0.17);
  base=mix(base,mix(sand,stone,steep),under);
  if !material{return base;}
+ // A distant pixel sees the source image and its waterline. There are no sub-image
+ // material bands left once it spans eight metres, except craters on rock and ice.
+ let wetness=1.0-0.35*exp(-abs(height-level)/2.0)*settled*near*unseen;
+ let unit=f.planet.x*7.450580596923828e-9*page_metric(pos.uv);
+ let craters=(ground_kind>0.5&&ground_kind<1.5)||ground_kind>2.5;
+ if footprint>=8.0&&(!craters||footprint>=unit*32768.0){return base*wetness;}
  // Octaves from 8 m to 3 cm, each with its value and gradient already faded by its weight.
  var m:array<vec4<f32>,9>;var w:array<f32,9>;var scale=8.0;
  var coarse=vec3<f32>(0);var fine=vec3<f32>(0);
@@ -751,7 +803,6 @@ fn measured_surface_albedo(point:vec3<f32>,height:f32,slope:f32,footprint:f32)->
  }
  let broad=m[0].w*0.2+m[1].w*0.22+m[2].w*0.24+m[3].w*0.26;
  let grit=m[4].w*0.28+m[5].w*0.32+m[6].w*0.34+m[7].w*0.32+m[8].w*0.28;
- let unit=f.planet.x*7.450580596923828e-9*page_metric(pos.uv);
  let seed=bitcast<u32>(f.geo.z)^(pos.face*0x9e3779b1u);
  // Bare ground: mottled soil with stones from 40 cm down to grit.
  var stones=chart_elements(pos,3u,seed+71u,0.12,false,footprint,unit);
@@ -801,7 +852,7 @@ fn measured_surface_albedo(point:vec3<f32>,height:f32,slope:f32,footprint:f32)->
   // Bedding follows height, slightly disturbed, and stays faint: a strong wander drew it in loops as well.
   let layers=sin(height*0.7+m[0].w*2.0+m[1].w*1.0)*max(w[0],w[1])*0.08;
   // Lichen as a soft, faint stain. The hard threshold it had drew pale patches like camouflage.
-  let lichen=smoothstep(-0.05,0.6,m[3].w+m[5].w*0.6+m[7].w*0.3)*(1.0-smoothstep(1800.0,3200.0,height))*select(1.0,0.0,ground_kind>0.5);
+  let lichen=smoothstep(-0.05,0.6,m[3].w+m[5].w*0.6+m[7].w*0.3)*max(w[3],max(w[5],w[7]))*(1.0-smoothstep(1800.0,3200.0,height))*select(1.0,0.0,ground_kind>0.5);
   let rock_detail=joints*joint_mean*exp(broad*1.2+grit*0.9+layers)*mix(vec3<f32>(1.0),vec3<f32>(1.07,1.05,0.97),lichen);
   detail=mix(detail,rock_detail,rock*select(1.0,0.55,ground_kind>2.5));rc=mix(rc,0.11,rock);rf=mix(rf,0.11,rock);element=mix(element,vec2<f32>(0),rock*select(1.0,0.0,ground_kind>2.5));
  }
@@ -819,16 +870,14 @@ fn measured_surface_albedo(point:vec3<f32>,height:f32,slope:f32,footprint:f32)->
   let light=0.36;let gap=-light*expected/max(1.0-expected,0.001);
   let lush=clamp(0.5+broad*1.6+grit*0.5+blades.y*0.65,0.0,1.0);
   let leaf=exp(broad*1.0+grit*1.3)*(1.0+gap*(1.0-blades.x)+blades.x*light+blades.y*0.42);
-  detail=mix(detail,leaf*mix(vec3<f32>(1.3,1.08,0.56),vec3<f32>(0.82,1.02,1.12),lush),green);rc=mix(rc,0.05,green);rf=mix(rf,0.09,green);element=mix(element,blades.zw,green);
+  let pigment=mix(vec3<f32>(1.3,1.08,0.56),vec3<f32>(0.82,1.02,1.12),lush);
+  detail=mix(detail,leaf*mix(vec3<f32>(1),pigment,max(w[0],max(w[2],blades.x))),green);rc=mix(rc,0.05,green);rf=mix(rf,0.09,green);element=mix(element,blades.zw,green);
  }
  // Snow keeps nearly its own colour, with wind-shaped relief.
  detail=mix(detail,vec3<f32>(exp(broad*0.1+grit*0.06)),snow);rc=mix(rc,0.03,snow);rf=mix(rf,0.012,snow);element=mix(element,vec2<f32>(0),snow);
  field_material_bump+=coarse*rc+fine*rf;
  if any(element!=vec2<f32>(0)){let t=chart_tangents(pos.face,pos.uv);field_material_bump+=t[0]*element.x+t[1]*element.y;}
- var albedo=base*max(detail,vec3<f32>(0.08));
- // Wet ground around the waterline, as on the procedural body.
- albedo*=1.0-0.35*exp(-abs(height-level)/2.0)*settled*near*unseen;
- return albedo;
+ return base*max(detail,vec3<f32>(0.08))*wetness;
 }
 // Data lag and provenance, per pixel. View 4 shows the level deficit (green none, red four or more)
 // with blue where the pixel wants detail finer than any source supplies, so what shows there is

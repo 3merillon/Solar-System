@@ -12,7 +12,7 @@ export async function createWorkerExplorer(canvas,onProgress,onFatal,tier='full'
  let sequence=0,closed=false,failed=null,queuedFrames=0,limit=2,stats={},rows=[],animation='{}',startup,ground=0,probeGround=undefined;
  const requests=new Map();
  const fail=error=>{if(failed||closed)return;failed=String(error);queuedFrames=0;for(const p of requests.values())p.reject(Error(failed));requests.clear();onFatal(failed);};
- const update=result=>{if(result?.stats)stats=result.stats;if(result?.telemetry)rows.push(...result.telemetry);if(result?.animation)animation=result.animation;if(result?.ground!==undefined)ground=result.ground;if(result?.probe!==undefined)probeGround=result.probe;};
+ const update=result=>{if(result?.stats)stats=result.stats;if(result?.worker_frame_cpu_ms!==undefined)stats.worker_frame_cpu_ms=result.worker_frame_cpu_ms;if(result?.telemetry)rows.push(...result.telemetry);if(result?.animation)animation=result.animation;if(result?.ground!==undefined)ground=result.ground;if(result?.probe!==undefined)probeGround=result.probe;};
  worker.onmessage=({data})=>{
   if(data.type==='progress'){onProgress(data);return;}
   if(data.type==='fatal'){fail(data.message);return;}
@@ -42,9 +42,10 @@ export async function createWorkerExplorer(canvas,onProgress,onFatal,tier='full'
    // packet: what the solar system draws this frame, sent with the frame so the two cannot part. Transferred.
    // probe: a direction in the surface body's axes whose terrain height comes back with the frame (probe_ground).
    probe_ground:()=>probeGround,
+   canRender(){if(failed)throw Error(failed);return queuedFrames<limit;},
    render(camera,dt,time,packet,trails,probe){
     if(failed)throw Error(failed);if(queuedFrames>=limit)return false;
-    queuedFrames++;rpc('render',[Array.from(camera),dt,time,packet,trails,probe?Array.from(probe):undefined],[...(packet?[packet.buffer]:[]),...(trails?[trails.buffer]:[])]).then(()=>queuedFrames--,error=>{queuedFrames=Math.max(0,queuedFrames-1);fail(error);});return true;
+    queuedFrames++;rpc('render',[camera,dt,time,packet,trails,probe?Array.from(probe):undefined],[...(packet?[packet.buffer]:[]),...(trails?[trails.buffer]:[])]).then(()=>queuedFrames--,error=>{queuedFrames=Math.max(0,queuedFrames-1);fail(error);});return true;
    },
    frame_queue_depth(value){if(![1,2].includes(value))throw Error('frame queue depth must be one or two');limit=value;return commands('frame_queue_depth',[value]);},
    async flush(){await rpc('flush');},

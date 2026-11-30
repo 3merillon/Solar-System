@@ -70,6 +70,21 @@ for(const preset of ['high','minimal']){
   const residual=rolls[0].sectors.reduce((s,v,i)=>s+Math.abs(v-rolls[2].sectors[(i+4)%8]),0)/8;
   report.cases.push({preset,check:'rolls',rolls,asymmetry:+asym.toFixed(4),residual:+residual.toFixed(4)});
   gate(`${preset}: missing clouds do not favour one side of the screen`,Math.abs(asym)<0.03,`left minus right missing fraction ${asym.toFixed(4)} averaged over four rolls (0.28 before the fix); rolls ${rolls.map(r=>r.missing).join(' ')}; roll 0 against roll 180 shifted ${residual.toFixed(4)}`);
+  // At this altitude the split is over 300,000 km out, beyond every ray
+  // through Earth. Changing the unused far grid must preserve the native
+  // angular filter and the resulting optical depth of the near pass.
+  await b.evaluate(`solarExplorer.camera=${JSON.stringify([eye,[0,0,0],t])};solarExplorer.configure({taa:false,cloud_history:false,cloud_speed:0,cloud_evolution:0,cloud_far_scale:1});`);
+  await runFrames(b,24);
+  const fine=await capture(b,`${dir}/${preset}-orbital-fine.bin`,RW,RH,'cloud');
+  await b.evaluate('solarExplorer.configure({cloud_far_scale:4})');
+  await runFrames(b,24);
+  const split=await capture(b,`${dir}/${preset}-orbital-split.bin`,RW,RH,'cloud');
+  let maxDelta=0,cloudy=0;
+  for(let i=6;i<fine.length;i+=8){
+   const a=h2f(fine.readUInt16LE(i)),c=h2f(split.readUInt16LE(i));
+   maxDelta=Math.max(maxDelta,Math.abs(a-c));if(a<.99)cloudy++;
+  }
+  gate(`${preset}: the inactive far grid preserves orbital definition`,cloudy>20&&maxDelta<.002,`${cloudy} cloudy texels, largest transmission difference ${maxDelta}`);
  }finally{await b.close();}
 }
 await writeFile(`${dir}/report.json`,JSON.stringify(report,null,1));

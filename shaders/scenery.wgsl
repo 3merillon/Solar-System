@@ -22,7 +22,7 @@ struct ScState {
  cover_count:atomic<u32>,cover_overflow:atomic<u32>,cover_candidates:atomic<u32>,cover_water_rejected:atomic<u32>,
  job_kind:u32,job_index:u32,jobs_done:u32,refresh_count:atomic<u32>,
  args:array<atomic<u32>,128>,
- dispatch:array<u32,15>,pad0:u32,
+ dispatch:array<u32,15>,cover_faces:u32,
  ready:array<u32,72>,
  leaf_ready:array<u32,16>,
  wanted:array<atomic<u32>,72>,
@@ -38,7 +38,7 @@ struct ScRead {
  counters:array<u32,16>,
  job_kind:u32,job_index:u32,jobs_done:u32,refresh_count:u32,
  args:array<u32,128>,
- dispatch:array<u32,15>,pad0:u32,
+ dispatch:array<u32,15>,cover_faces:u32,
  ready:array<u32,72>,
  leaf_ready:array<u32,16>,
  wanted:array<u32,72>,
@@ -152,6 +152,7 @@ fn scenery_begin(){
   }
  }
  sc_state.job_kind=kind;sc_state.job_index=index;sc_state.job=select(0xffffffffu,(kind<<16u)|index,kind!=0u);
+ cv_schedule();
  for(var i=0u;i<15u;i++){sc_state.dispatch[i]=0u;}
  for(var i=0u;i<5u;i++){sc_state.dispatch[i*3u+1u]=1u;sc_state.dispatch[i*3u+2u]=1u;}
  if kind==1u{sc_state.dispatch[0]=(SC_TEMPLATE_QUADS+63u)/64u+1024u;}
@@ -360,7 +361,9 @@ fn sc_place(slot:u32,priority:u32){
  if again{sc_instances[slot].contact.y+=old.lo.w-s.lo.w;}
  sc_instances[slot].hi.w=f32(choice.kind);sc_instances[slot].lo.w=s.lo.w;
  atomicAdd(&sc_state.generated,1u);
- sc_support_cache.stamps[slot]=0u;
+ // Zero means vacant; a live record without reusable support uses the
+ // permanently invalid stamp, including on the frame of its publication.
+ sc_support_cache.stamps[slot]=select(0u,0xffffffffu,choice.kind!=0u);
 }
 // The band one placement dispatch serves (x: 0 near, 1 middle, 2 far). One program dispatched three times in that
 // order, each with its own small uniform, so that the code compiles once, not once per band.
@@ -369,8 +372,16 @@ fn sc_place(slot:u32,priority:u32){
 // The same published proxy and canonical detail field support both terrain and
 // props. Canonical radial anchors do not slide along camera rays as LOD changes.
 fn sc_support(key:vec3<i32>)->vec4<f32>{
- let basis=basis_for(key,2u);var p=vec3<f32>(0);var total=0.0;
- for(var j=0u;j<3u;j++){if basis.weights[j]<=0.0{continue;}let slot=lookup_morph(key_from_sample(basis.ids[j]));if slot==NONE{return vec4<f32>(0,0,0,-1);}
+ // Use the active draw's welded vertex map. This also handles stitched edges and
+ // shared cube-face corners without rewalking neighbour leaves or probing the vertex hash.
+ let node=find_leaf(key,2u);
+ let entry=terrain.patch_lookup[terrain.active_bank*NODE_CAP+node];
+ let patch_index=entry>>4u;
+ if patch_index>=terrain.reserved[1].w||terrain.published_nodes[patch_index]!=node{return vec4<f32>(0,0,0,-1);}
+ let basis=basis_in_patch(key,node,2u,entry&15u);
+ let first=(terrain.active_bank*f.tier_a.y+patch_index)*SAMPLES;
+ var p=vec3<f32>(0);var total=0.0;
+ for(var j=0u;j<3u;j++){if basis.weights[j]<=0.0{continue;}let slot=vertex_map[first+basis.ids[j]];
   p+=relative(morph_sample(read_morph(slot),f.lod.x))*basis.weights[j];total+=basis.weights[j];}
  p/=max(0.000001,total);let weight=surface_relief_weight(p);
  if weight>0.0{
@@ -471,7 +482,9 @@ const SC_REFRESH_CAP:u32=65536u;
 struct ScCulled {valid:bool,s:ScInstance,root:vec3<f32>,distance:f32,variant:u32,kind:u32}
 fn sc_cull_record(slot:u32)->ScCulled{
  var out:ScCulled;out.valid=false;
- if slot>=sc_cap()||(f.scenery_limits.w!=0u&&slot+1u!=f.scenery_limits.w){return out;}let s=sc_instances[slot];let kind=u32(s.hi.w);
+ if slot>=sc_cap()||(f.scenery_limits.w!=0u&&slot+1u!=f.scenery_limits.w){return out;}
+ if sc_support_cache.stamps[slot]==0u{return out;}
+ let s=sc_instances[slot];let kind=u32(s.hi.w);
  if kind==0u||!sc_record_current(s.key.w)||s.identity.w!=bitcast<u32>(f.geo.z){return out;}
  let variant=u32(s.shape.z);if variant>=sc_state.variants{return out;}
  if (kind==1u&&f.scenery.x<0.5)||(kind==2u&&f.scenery.y<0.5)||sc_random(sc_cell_hash(s.key.x,s.key.y,s.key.z)+8u)>f.scenery.z{return out;}
@@ -516,7 +529,7 @@ fn scenery_refresh(@builtin(global_invocation_id) id:vec3<u32>){
  while band<2u{let n=atomicLoad(&sc_state.refresh_bands[band]);if i<n{break;}i-=n;band++;}
  let slot=sc_work.queue[band*SC_REFRESH_CAP+i];let c=sc_cull_record(slot);if !c.valid{return;}
  let s=c.s;let root=c.root;let distance=c.distance;let variant=c.variant;let tree=c.kind==1u;let up=normalize(s.hi.xyz+s.lo.xyz);let serial=sc_support_cache.stamp_key.x;
- atomicAdd(&sc_state.support_refreshed,1u);sc_support_cache.stamps[slot]=0u;
+ atomicAdd(&sc_state.support_refreshed,1u);sc_support_cache.stamps[slot]=0xffffffffu;
  var support=sc_support(bitcast<vec3<i32>>(s.identity.xyz));var complete=support.w>=0.0;
  if support.w<0.0{atomicAdd(&sc_state.support_error,1u);if s.contact.w==0.0{return;}support=vec4<f32>(root+up*s.contact.y,1);}
  let delta=length(support.xyz-root);atomicMax(&sc_state.max_contact,bitcast<u32>(delta));
@@ -535,7 +548,7 @@ fn scenery_refresh(@builtin(global_invocation_id) id:vec3<u32>){
  let burial=settle-foot.offset;
  sc_instances[slot].contact=vec4<f32>(burial,dot(support.xyz-root,up),foot.burial,select(s.contact.w,0.0005,s.contact.w==0.0));
  sc_instances[slot].support=vec4<f32>(support.xyz-up*burial,s.support.w);
- if complete&&!sc_support_moving(){sc_support_cache.stamps[slot]=serial;}
+ if complete&&serial!=0u&&!sc_support_moving(){sc_support_cache.stamps[slot]=serial;}
 }
 @compute @workgroup_size(64)
 fn scenery_cull(@builtin(global_invocation_id) id:vec3<u32>){
@@ -656,6 +669,7 @@ struct ScSurface {
 // cards flutter. Bound in model units at full controls: 0.018 * 1.69 * 3 + 0.02 * 3 + 0.006 * 3 < 0.2 (culling margin).
 fn sc_wind_dir(yaw:f32)->vec3<f32>{let speed=length(f.wind.xy);let wind=f.wind.xy/max(0.001,speed);return vec3<f32>(wind.x*cos(yaw)+wind.y*sin(yaw),0,-wind.x*sin(yaw)+wind.y*cos(yaw));}
 fn sc_wind_model(v:ScV,phase:f32,yaw:f32)->vec3<f32>{
+ if v.material==SM_ROCK{return v.p;}
  let speed=length(f.wind.xy);let gain=f.scenery_work.z*min(1.5,speed/8.0);if gain<=0.0{return v.p;}
  let dir=sc_wind_dir(yaw);let t=f.planet.w;
  let sway=0.75*sin(t*1.1)+0.25*sin(t*1.7+phase*6.2831853);
@@ -692,19 +706,15 @@ fn sc_dither(pixel:vec2<f32>,index:u32)->f32{
 // Whether this class draws this pixel of an object between two levels (complementary dithering).
 fn sc_lod_keep(k:u32,lod:f32,d:f32)->bool{let b=floor(lod);let fr=lod-b;if f32(k)==b{return d>=fr;}if f32(k)==b+1.0{return d<fr;}return false;}
 struct ScShaded {albedo:vec3<f32>,rough:f32,normal:vec3<f32>,tag:f32,alpha:f32}
-fn sc_leaf_sample(layer:u32,uv:vec2<f32>)->array<vec4<f32>,2>{
- let c=textureSample(sc_leaf_color,sc_leaf_sampler,uv,i32(layer));let n=textureSample(sc_leaf_normal,sc_leaf_sampler,uv,i32(layer));return array<vec4<f32>,2>(c,n);
-}
-fn sc_leaf_sample_level(layer:u32,uv:vec2<f32>,lod:f32)->array<vec4<f32>,2>{
- let c=textureSampleLevel(sc_leaf_color,sc_leaf_sampler,uv,i32(layer),lod);let n=textureSampleLevel(sc_leaf_normal,sc_leaf_sampler,uv,i32(layer),lod);return array<vec4<f32>,2>(c,n);
-}
-// The material of a prop fragment. `facing` is the view direction toward the eye (or the capture eye).
-fn sc_surface(v:ScSurface,front:bool,facing:vec3<f32>,leaf:array<vec4<f32>,2>)->ScShaded{
+fn sc_surface(v:ScSurface,front:bool,capture:bool)->ScShaded{
  let material=v.info.x&255u;let species=(v.info.x>>8u)&255u;let aux=v.info.x>>16u;let seed=v.info.z;
  var n=normalize(v.n);let t=normalize(v.t-n*dot(v.t,n));let b=cross(n,t);
  var out=ScShaded(vec3<f32>(0.2),0.9,n,-101.0,1.0);
- let dx=dpdx(v.p);let dy=dpdy(v.p);let footprint=max(length(dx),length(dy));
+ // Capture geometry is drawn in model units; all material frequencies are per metre.
+ let scale=select(1.0,v.misc.z,capture);
+ let dx=dpdx(v.p)*scale;let dy=dpdy(v.p)*scale;let footprint=max(length(dx),length(dy));
  let local_dx=dpdx(v.local)*max(v.misc.z,.05);let local_dy=dpdy(v.local)*max(v.misc.z,.05);
+ let uv=sc_leaf_uv(v);let uv_dx=dpdx(uv);let uv_dy=dpdy(uv);
  switch material{
   case 1u,9u:{
    // Bark along the branch: x around (metres), y along (metres).
@@ -715,29 +725,37 @@ fn sc_surface(v:ScSurface,front:bool,facing:vec3<f32>,leaf:array<vec4<f32>,2>)->
   case 2u,7u:{
    // A leaf or fern card from the species' layer of the twig atlas.
    let layer=select(aux&15u,SC_FERN_LAYER,material==7u);
-   let c=leaf[0];out.alpha=c.a;
+   // The same footprint filter follows a twig through its mesh and impostor.
+   let c=textureSampleGrad(sc_leaf_color,sc_leaf_sampler,uv,i32(layer),uv_dx,uv_dy);
+   if c.a<.5{discard;}
+   let leaf=textureSampleGrad(sc_leaf_normal,sc_leaf_sampler,uv,i32(layer),uv_dx,uv_dy);
    let tint=0.88+0.24*sc_random(seed+11u);var col=c.rgb*c.rgb*tint*vec3<f32>(1.0+0.08*(sc_random(seed+12u)-0.5),1.0,1.0-0.1*sc_random(seed+13u));
    // The underside of a leaf is paler.
    if !front{col=mix(col,dot(col,vec3<f32>(0.33))*vec3<f32>(1.1,1.2,0.9),0.35)*1.12;}
    out.albedo=col*v.shade.x;out.rough=0.62;
-   let tn=vec3<f32>(leaf[1].xy*2.0-1.0,0.0);let side=select(-1.0,1.0,front);
+   let tn=vec3<f32>(leaf.xy*2.0-1.0,0.0);let side=select(-1.0,1.0,front);
    let facing_n=n*side;out.normal=normalize(facing_n*0.8+(t*tn.y+b*tn.x)*0.6);
-   let transl=clamp(leaf[1].z,0.0,1.0)*sc_species_base(layer).translucency*2.0;
+   let translucency=select(sc_species_base(layer).translucency,.44,material==SM_FERN);
+   let transl=clamp(leaf.z,0.0,1.0)*translucency*2.0;
    out.tag=-102.0-0.45*clamp(transl,0.0,1.0);
   }
   case 3u,6u:{
    let fam=select(species,aux&15u,material==6u);let low=clamp(v.local.y*0.5+0.5,0.0,1.0);
    let local=v.local*max(v.misc.z,0.05)+select(vec3<f32>(0),vec3<f32>(f32(aux>>4u)*13.1),material==6u);
-   let m=sc_rock_material(select(fam,2u,material==6u),local,dot(n,sc_surface_up(v)),seed,v.misc.x,v.misc.y,f.solar.w>0.5,footprint,low);
+   let m=sc_rock_material(fam,local,dot(n,sc_surface_up(v)),seed,v.misc.x,v.misc.y,f.solar.w>0.5,footprint,low);
    var col=m.albedo;if f.solar.w>2.5{col=mix(col,vec3<f32>(0.62,0.66,0.7),0.75);}
    let tx=cross(dy,n);let ty=cross(n,dx);let det=dot(dx,tx);
    let gradient=(tx*dot(local_dx,m.gradient)+ty*dot(local_dy,m.gradient))*select(-1.0,1.0,det>=0.0)/max(abs(det),1e-10);
    out.albedo=col*v.shade.x;out.rough=m.rough;out.normal=normalize(n-gradient/max(1.0,length(gradient)*3.0));out.tag=-103.0;
+   // The existing half-float tag holds a pebble's bounded camera-ray
+   // thickness at roughly one-millimetre precision. Larger rocks keep -103.
+   if material==SM_PEBBLE{out.tag=-128.0-128.0*clamp(v.shade.z,0.0,0.5);}
   }
   case 4u,5u:{
    // Grass blades and reeds: base darker, tips lighter and drier.
    let h=v.uv.y;let dry=sc_random(seed+aux*7u+3u);var col=mix(vec3<f32>(0.035,0.07,0.018),vec3<f32>(0.10,0.15,0.035),h);
-   col=mix(col,vec3<f32>(0.21,0.18,0.08),dry*dry*0.6*h);
+   let straw=clamp(.15+.7*(1.0-v.misc.x)+.35*dry,0.0,1.0);
+   col=mix(col,vec3<f32>(0.23,0.17,0.062),straw*straw*h);
    if material==5u{col=select(mix(vec3<f32>(0.05,0.08,0.025),vec3<f32>(0.14,0.15,0.06),h),vec3<f32>(0.09,0.05,0.025),(aux&16u)!=0u);}
    out.albedo=col*v.shade.x*(0.85+0.3*sc_random(seed+19u));out.rough=0.7;out.normal=normalize(select(-n,n,front)*0.7+sc_surface_up(v)*0.5);
    // Reeds carry their own tag (-102.4375, exact in half precision) so the water gate can tell them from grass.
@@ -759,10 +777,8 @@ fn sc_leaf_uv(v:ScSurface)->vec2<f32>{let quad=((v.info.x>>16u)>>4u)&3u;return v
  if sc_dither(v.clip.xy,v.info.y+42931u)>=v.misc.w{discard;}
  let morph_rock=(v.info.x&255u)==SM_ROCK;
  if !morph_rock&&!sc_lod_keep(v.info.w&255u,v.shade.w,sc_dither(v.clip.xy,v.info.y)){discard;}
- let material=v.info.x&255u;let layer=select((v.info.x>>16u)&15u,SC_FERN_LAYER,material==7u);
- let leaf=sc_leaf_sample(layer,sc_leaf_uv(v));
- let m=sc_surface(v,front,normalize(-v.p),leaf);
- if (material==2u||material==7u)&&m.alpha<0.5{discard;}
+ let material=v.info.x&255u;
+ let m=sc_surface(v,front,false);
  if material==8u&&m.alpha<0.5{discard;}
  var n=m.normal;if (material==2u||material==4u||material==5u||material==7u)&&dot(n,-v.p)<0.0{n=-n;}
  return ScGbuffer(vec4<f32>(v.p,sc_radial_height(v.p)),vec4<f32>(n,m.tag),vec4<f32>(m.albedo,m.rough),0.1/max(0.1,dot(v.p,f.forward.xyz)));
@@ -782,9 +798,7 @@ fn sc_leaf_uv(v:ScSurface)->vec2<f32>{let quad=((v.info.x>>16u)>>4u)&3u;return v
 }
 struct ScAtlas {@location(0) color:vec4<f32>,@location(1) normal:vec4<f32>}
 @fragment fn scenery_capture_fragment(v:ScSurface,@builtin(front_facing) front:bool)->ScAtlas{
- let material=v.info.x&255u;let layer=select((v.info.x>>16u)&15u,SC_FERN_LAYER,material==7u);
- let leaf=sc_leaf_sample_level(layer,sc_leaf_uv(v),1.0);
- let m=sc_surface(v,front,vec3<f32>(0,0,1),leaf);if (material==2u||material==7u)&&m.alpha<0.5{discard;}
+ let material=v.info.x&255u;let m=sc_surface(v,front,true);
  let extent=bitcast<f32>(sc_render_state.bounds[sc_render_state.job_index]);
  // The capture eye looks along -frame[2]: two-sided surfaces face it, as drawn ones face the camera.
  var n=m.normal;if (material==2u||material==4u||material==5u||material==7u)&&dot(n,v.toward)<0.0{n=-n;}
@@ -830,13 +844,14 @@ fn sc_atlas_lod(uv_size:f32)->i32{return i32(clamp(floor(log2(max(1.0,uv_size)))
  let s=sc_objects[u32(v.info.z)];let tree=u32(s.hi.w)==1u;let m=sc_model(s);let frame=sc_view(normalize(v.n));let local=(frame[0]*v.uv.x+frame[1]*v.uv.y)*v.info.w*1.08;
  let cf=sc_oct_encode(normalize(v.n))*8.0-0.5;let origin=vec2<i32>(floor(cf));let fraction=fract(cf);var color=vec4<f32>(0);var normal=vec3<f32>(0);var point=vec3<f32>(0);var weight_sum=0.0;
  let lod=sc_atlas_lod(max(length(dpdx(v.uv)),length(dpdy(v.uv)))*f32(f.tier_c.y)*0.5);
+ if sc_dither(v.clip.xy,u32(v.info.z)+42931u)>=v.color.x{discard;}
+ let top=select(2u,3u,tree);if !sc_lod_keep(top,v.info.y,sc_dither(v.clip.xy,u32(v.info.z))){discard;}
  for(var y=0;y<2;y++){for(var x=0;x<2;x++){var cell=origin+vec2<i32>(x,y);if cell.x<0{cell=vec2<i32>(0,7-cell.y);}if cell.x>7{cell=vec2<i32>(7,7-cell.y);}if cell.y<0{cell=vec2<i32>(7-cell.x,0);}if cell.y>7{cell=vec2<i32>(7-cell.x,7);}cell=clamp(cell,vec2<i32>(0),vec2<i32>(7));let capture=sc_view(sc_cell_dir(cell));var q=vec2<f32>(dot(local,capture[0]),dot(local,capture[1]))/v.info.w;var tap=sc_atlas_sample(cell,q,i32(v.info.x),lod,v.info.w);
   // One bounded parallax correction along the runtime ray in model space.
   let denom=max(0.15,dot(frame[2],capture[2]));let t=(tap.nd.w-dot(local,capture[2]))/denom;let hit=local+frame[2]*t;q=vec2<f32>(dot(hit,capture[0]),dot(hit,capture[1]))/v.info.w;tap=sc_atlas_sample(cell,q,i32(v.info.x),lod,v.info.w);
   let w=select(1.0-fraction.x,fraction.x,x==1)*select(1.0-fraction.y,fraction.y,y==1);color+=tap.color*w;normal+=tap.nd.xyz*tap.color.a*w;point+=(local+frame[2]*(tap.nd.w-dot(local,capture[2]))/denom)*tap.color.a*w;weight_sum+=tap.color.a*w;
  }}
- if sc_dither(v.clip.xy,u32(v.info.z)+42931u)>=v.color.x{discard;}if color.a<0.45{discard;}
- let top=select(2u,3u,tree);if !sc_lod_keep(top,v.info.y,sc_dither(v.clip.xy,u32(v.info.z))){discard;}
+ if color.a<0.45{discard;}
  // The capture stored model-space points relative to the model centre at unit size; place them with the object's model.
  let p=s.support.xyz+m*(sc_center(tree)+point/max(0.0001,weight_sum));
  let n=normalize(transpose(sc_inverse3(m))*normal);

@@ -23,6 +23,39 @@ const CV_WINDOW:u32=512u;
 fn cv_sub()->i32{let cell=f.planet.x/262144.0;return clamp(i32(exp2(round(log2(max(cell/1.5,1.0))))),1,16);}
 fn cv_metres()->f32{return f.planet.x/262144.0/f32(cv_sub());}
 fn cv_reach()->f32{return f.cover.y;}
+fn cv_half()->i32{return min(i32(ceil(cv_reach()/cv_metres()))+1,i32(CV_WINDOW/2u));}
+fn cv_origin(chart:vec3<f32>,scale:f32,half:i32)->vec2<i32>{
+ return vec2<i32>(floor((chart.xy/chart.z*.5+.5)*scale))-vec2<i32>(half);
+}
+// Once per projected camera. Only intersecting face windows participate; at
+// a cube corner all three are retained. Generation and emission use this
+// identical list so an old toroidal slot cannot be emitted after a fast cut.
+fn cv_schedule(){
+ let eye=f.eye_hi.xyz+f.eye_lo.xyz;let half=cv_half();let side=half*2;
+ let scale=524288*cv_sub();var faces=0u;var count=0u;
+ if f.cover.x>.5{
+  for(var axis=0u;axis<3u;axis++){
+   let face=2u*axis+u32(eye[axis]<0.0);let chart=sc_face_project(face,eye);
+   if chart.z<=0.0||chart.z<length(eye)*.45{continue;}
+   let origin=cv_origin(chart,f32(scale),half);
+   if any(origin>=vec2<i32>(scale))||any(origin+side<=vec2<i32>(0)){continue;}
+   faces|=face<<(3u*count);count++;
+  }
+ }
+ sc_state.cover_faces=faces;
+ let groups=(u32(side)+7u)/8u;
+ // Last three words of the unused draw slot 15 abut the variant dispatches.
+ atomicStore(&sc_state.args[125],groups);atomicStore(&sc_state.args[126],groups);atomicStore(&sc_state.args[127],count);
+}
+struct CoverCell {face:u32,c:vec2<i32>,slot:u32,valid:bool}
+fn cv_cell(id:vec3<u32>,half:i32,sub:i32)->CoverCell{
+ let face=(sc_state.cover_faces>>(3u*id.z))&7u;let scale=524288*sub;
+ let chart=sc_face_project(face,f.eye_hi.xyz+f.eye_lo.xyz);
+ let c=cv_origin(chart,f32(scale),half)+vec2<i32>(id.xy);
+ let valid=all(id.xy<vec2<u32>(u32(2*half)))&&all(c>=vec2<i32>(0))&&all(c<vec2<i32>(scale));
+ let slot=face*CV_WINDOW*CV_WINDOW+(u32(c.y)&(CV_WINDOW-1u))*CV_WINDOW+(u32(c.x)&(CV_WINDOW-1u));
+ return CoverCell(face,c,slot,valid);
+}
 fn cv_lists(kind:u32,lod:f32)->vec2<u32>{
  if kind>1u{return vec2<u32>(kind,99u);}
  if lod<=0.0{return vec2<u32>(0u,99u);}if lod>=1.0{return vec2<u32>(1u,99u);}return vec2<u32>(0u,1u);
@@ -40,15 +73,10 @@ fn cv_green(base:Sample)->f32{
  return smoothstep(.35,.40,c.g/sum)*smoothstep(1.05,1.25,c.g/max(c.b,.001))*(1.0-smoothstep(.2,.35,sum/3.0));
 }
 @compute @workgroup_size(8,8)
-fn scenery_cover_place(@builtin(global_invocation_id) id:vec3<u32>,@builtin(local_invocation_index) lid:u32,@builtin(workgroup_id) wg:vec3<u32>){
- field_final=true;let face=id.z;let eye=f.eye_hi.xyz+f.eye_lo.xyz;let chart=sc_face_project(face,eye);
- let sub=cv_sub();let metres=cv_metres();let reach=cv_reach();
- let half=min(i32(ceil(reach/metres))+1,i32(CV_WINDOW/2u));
- if f.cover.x<0.5||chart.z<length(eye)*0.45||i32(id.x)>=2*half||i32(id.y)>=2*half{return;}
- let scale=524288.0*f32(sub);let center=vec2<i32>(floor((chart.xy/chart.z*0.5+0.5)*scale));
- let c=center-vec2<i32>(half)+vec2<i32>(id.xy);
- if any(c<vec2<i32>(0))||any(c>=vec2<i32>(524288*sub)){return;}
- let slot=face*CV_WINDOW*CV_WINDOW+(u32(c.y)&(CV_WINDOW-1u))*CV_WINDOW+(u32(c.x)&(CV_WINDOW-1u));
+fn scenery_cover_place(@builtin(global_invocation_id) id:vec3<u32>){
+ field_final=true;let sub=cv_sub();let reach=cv_reach();let half=cv_half();
+ let cell=cv_cell(id,half,sub);if !cell.valid{return;}
+ let face=cell.face;let c=cell.c;let slot=cell.slot;
  let old=cover_history[slot];let identity=old.identity;
  let known=(identity.y&0x80000000u)!=0u&&all((identity.xy&vec2<u32>(CV_COORD))==vec2<u32>(c))&&identity.z==bitcast<u32>(f.geo.z);
  let frame=terrain.frame_count&65535u;
@@ -61,18 +89,18 @@ fn scenery_cover_place(@builtin(global_invocation_id) id:vec3<u32>,@builtin(loca
  // Reach and thinning by the distance over the ground (the canonical point lies on the sphere at sea level).
  let base=base_position(key);let rel=relative(base);let n=base.normal.xyz;let flat=rel-n*dot(rel,n);let along=length(flat);
  if along>reach{return;}
- let blocked=urban_blocked(base.hi.xyz,base.lo.xyz,1.3);
- if blocked&&!known{return;}
  let thin=1.0-0.8*smoothstep(reach*0.45,reach,along);
  let density=smoothstep(sc_random(seed+2u)-.08,sc_random(seed+2u)+.08,thin*f.cover.z);
  if density<=0.&&!known{return;}
- let s=radial_sample(key,24u);let slope=dot(s.normal.xyz,n);let height=s.lo.w;
  // Cull at the displayed root. A canonical-height cull can discard a visible
  // plant while the terrain is still morphing during travel.
  var support=sc_support(key);
  if support.w<0.0{if !known{return;}support=vec4<f32>(rel+old.instance.p.xyz,1.0);}
  let at=support.xyz;let d=length(at);
  let z=dot(at,f.forward.xyz);if z< -3.0||abs(dot(at,f.right.xyz))>max(z,0.0)*f.view.z*f.view.w+4.0||abs(dot(at,f.up.xyz))>max(z,0.0)*f.view.w+4.0{return;}
+ let blocked=urban_blocked(base.hi.xyz,base.lo.xyz,1.3);
+ if blocked&&!known{return;}
+ let s=radial_sample_at(key,24u,base);let slope=dot(s.normal.xyz,n);let height=s.lo.w;
  atomicAdd(&sc_state.cover_candidates,1u);
  let e=sc_eco(base.hi.xyz,base.lo.xyz,height,slope);
  // Choose what grows here.
@@ -106,7 +134,7 @@ fn scenery_cover_place(@builtin(global_invocation_id) id:vec3<u32>,@builtin(loca
  let old_alpha=select(0.0,f32((identity.x>>23u)&255u)/255.0,known);
  let alpha=select(habitat,old_alpha+clamp(habitat-old_alpha,-max(0.,f.forward.w)/.35,max(0.,f.forward.w)/.35),known);
  let up=normalize(base.hi.xyz+base.lo.xyz);
- let ring=f32(max(abs(c.x-center.x),abs(c.y-center.y)))/f32(half);
+ let offset=abs(vec2<i32>(id.xy)-vec2<i32>(half));let ring=f32(max(offset.x,offset.y))/f32(half);
  var eligibility=alpha*density*(1.-smoothstep(reach*.80,reach,along))*(1.-smoothstep(.84,.99,ring));
  var size=0.75+0.55*sc_random(seed+4u);
  if k==3u&&airless{size*=1.4;}
@@ -157,12 +185,11 @@ fn scenery_cover_place(@builtin(global_invocation_id) id:vec3<u32>,@builtin(loca
   atomicAdd(&sc_state.cover_overflow,total-accepted);
  }
 }
-@compute @workgroup_size(64) fn scenery_cover_emit(@builtin(global_invocation_id) id:vec3<u32>){
- let slot=id.x;if slot>=6u*CV_WINDOW*CV_WINDOW||f.cover.x<.5{return;}
- let face=slot/(CV_WINDOW*CV_WINDOW);let eye=f.eye_hi.xyz+f.eye_lo.xyz;let chart=sc_face_project(face,eye);if chart.z<length(eye)*.45{return;}
+@compute @workgroup_size(8,8) fn scenery_cover_emit(@builtin(global_invocation_id) id:vec3<u32>){
+ let sub=cv_sub();let cell=cv_cell(id,cv_half(),sub);if !cell.valid{return;}
+ let face=cell.face;let slot=cell.slot;
  let h=cover_history[slot];if (h.identity.y&0x80000000u)==0u||(h.identity.w&65535u)!=(terrain.frame_count&65535u){return;}
- let sub=cv_sub();let half=min(i32(ceil(cv_reach()/cv_metres()))+1,i32(CV_WINDOW/2u));let center=vec2<i32>(floor((chart.xy/chart.z*.5+.5)*524288.0*f32(sub)));
- let c=vec2<i32>(h.identity.xy&vec2<u32>(CV_COORD));if any(c<center-vec2<i32>(half))||any(c>=center+vec2<i32>(half))||h.identity.z!=bitcast<u32>(f.geo.z){return;}
+ let c=cell.c;if any((h.identity.xy&vec2<u32>(CV_COORD))!=vec2<u32>(c))||h.identity.z!=bitcast<u32>(f.geo.z){return;}
  let inst=h.instance;let seed=inst.seed;let unit=1024/sub;let jitter=vec2<i32>(i32(hash(seed)%u32(unit)),i32(hash(seed+1u)%u32(unit)))&vec2<i32>(-2);
  let coord=c*unit-vec2<i32>(Q)+jitter;let base=base_position(cube_key(face,coord.x,coord.y));
  let p=relative(base)+inst.p.xyz;let lod=f32(u32(inst.p.w)&4095u)/4095.;let lists=cv_lists(inst.kind&255u,lod);let bucket=(h.identity.w>>16u)&255u;var emitted=false;
@@ -194,6 +221,11 @@ fn scenery_cover_draws(){
  out.info=vec4<u32>(v.material|(SC_SHRUB<<8u)|(v.aux<<16u),inst.seed,inst.seed,select(0u,1u,list==1u));
  let visibility=vec2<f32>(f32(u32(inst.p.w)&4095u),f32(u32(inst.p.w)>>12u))/4095.;
  out.local=v.p;out.shade=vec4<f32>(v.ao,v.radius*ys.y,v.uv.y*2.0*ys.y,visibility.x);
+ if v.material==SM_PEBBLE{
+  // Twice the signed front-to-center projection estimates the local solid
+  // chord. Interpolate before clamping to let it taper at the silhouette.
+  out.shade.z=2.0*dot(-normalize(p),b*v.n)*(v.extra*ys.y);
+ }
  out.misc=vec4<f32>(f32((inst.kind>>16u)&255u)/255.0,f32(inst.kind>>24u)/255.0,ys.y,visibility.y);
  return out;
 }

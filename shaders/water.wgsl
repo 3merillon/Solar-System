@@ -2,6 +2,7 @@
 // Inspired by Planets' shared trochoidal spectrum. No imported assets.
 // hi.w: 1 while the chart is enabled (water under an eye within 1 km of it), else 0. status.z: the wave height
 // under the eye (read by the water audit); status.w: 1 when the coastal bed is rebuilt this frame.
+// status.x is this frame's measured eye water level, including the dry sentinel.
 struct WaterChart { hi:vec4<f32>,lo:vec4<f32>,right:vec4<f32>,up:vec4<f32>,status:vec4<f32> }
 struct WaterCharts { charts:array<WaterChart,2> }
 @group(0) @binding(30) var<storage,read_write> water_chart_write:WaterCharts;
@@ -13,6 +14,9 @@ struct WaterCharts { charts:array<WaterChart,2> }
 @group(0) @binding(42) var<storage,read_write> bed_write:array<vec4<f32>>;
 @group(0) @binding(43) var<storage,read> bed:array<vec4<f32>>;
 
+// Dispatch arguments for bed, waves and foam. Written after projection and
+// page publication so an approaching camera activates the chart on this frame.
+@group(0) @binding(195) var<storage,read_write> water_jobs:array<u32,9>;
 @compute @workgroup_size(1)
 fn water_chart_prepare(){
  let parity=f.numeric.y;let old=water_chart_write.charts[1u-parity];var m=old;
@@ -32,7 +36,14 @@ fn water_chart_prepare(){
  }else{m.right.w=0.0;m.hi.w=select(0.0,1.0,enabled);if has_water{m.lo=vec4<f32>(m.lo.xyz+radial*(chart_level-m.lo.w),chart_level);}}
  // The bed chart is rebuilt when it moves, and on a measured body once after the page tables go quiet. Its pages may have arrived after it was built.
  let rebuild=select(0.0,1.0,reset||distance>32.0||(field_measured()&&f.field_serial.z==8u));
- m.status=vec4<f32>(0,0,wave_raw(f.eye_hi.xyz,f.eye_lo.xyz-radial*f.eye_hi.w,0.15,vec3<f32>(0),vec3<f32>(0)).field.w*water_wave_scale(level),rebuild);
+ m.status=vec4<f32>(chart_level,0,wave_raw(f.eye_hi.xyz,f.eye_lo.xyz-radial*f.eye_hi.w,0.15,vec3<f32>(0),vec3<f32>(0)).field.w*water_wave_scale(level),rebuild);
+ let clear_foam=water_chart_write.charts[parity].hi.w>0.0;
+ water_jobs[0]=select(0u,16u,enabled&&rebuild>0.0);water_jobs[1]=16u;water_jobs[2]=1u;
+ // The wave cache has two full squares and three successively halved ones.
+ // Its contiguous groups occupy exactly 149/64 of a full square.
+ let row=f.tier_c.z/8u;
+ water_jobs[3]=select(0u,row,enabled);water_jobs[4]=149u*row/64u;water_jobs[5]=1u;
+ water_jobs[6]=select(0u,64u,enabled||clear_foam);water_jobs[7]=64u;water_jobs[8]=1u;
  water_chart_write.charts[parity]=m;
 }
 @compute @workgroup_size(8,8)
@@ -143,12 +154,21 @@ fn wave_size(level:u32)->u32{let base=f.tier_c.z;return select(base>>level,base,
 fn wave_offset(level:u32)->u32{let unit=(f.tier_c.z*f.tier_c.z)/64u;let steps=array<u32,5>(0u,64u,80u,84u,85u);return unit*steps[level];}
 fn mix_jet(a:WaveJet,b:WaveJet,t:f32)->WaveJet{return WaveJet(mix(a.field,b.field,t),mix(a.curvature,b.curvature,t));}
 @compute @workgroup_size(8,8)
-fn water_cache_generate(@builtin(global_invocation_id) id:vec3<u32>){
- let size=wave_size(id.z);if id.x>=size||id.y>=size{return;}let m=water_chart.charts[f.numeric.y];if m.hi.w==0.0{return;}
- let p=((vec2<f32>(id.xy)+0.5)/f32(size)-0.5)*select(256.0,64.0,id.z==4u)+select(vec2<f32>(0),fine_center(),id.z==4u);let offset=m.right.xyz*p.x+m.up.xyz*p.y;
+fn water_cache_generate(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_id) lane:vec3<u32>){
+ let row=f.tier_c.z/8u;
+ let tile=group.y*row+group.x;
+ let unit=row*row/64u;
+ var level=0u;
+ if tile>=85u*unit{level=4u;}else if tile>=84u*unit{level=3u;}
+ else if tile>=80u*unit{level=2u;}else if tile>=64u*unit{level=1u;}
+ let size=wave_size(level);let tiles_wide=size/8u;
+ let local_tile=tile-wave_offset(level)/64u;
+ let texel=vec2<u32>(local_tile%tiles_wide,local_tile/tiles_wide)*8u+lane.xy;
+ let m=water_chart.charts[f.numeric.y];
+ let p=((vec2<f32>(texel)+0.5)/f32(size)-0.5)*select(256.0,64.0,level==4u)+select(vec2<f32>(0),fine_center(),level==4u);let offset=m.right.xyz*p.x+m.up.xyz*p.y;
  let radial=normalize(m.hi.xyz+m.lo.xyz);let lo=m.lo.xyz+offset-radial*(m.lo.w+dot(offset,offset)/(2.0*f.planet.x));
- let footprint=select(0.25*exp2(f32(id.z)*2.0),0.0625,id.z==4u);
- wave_cache_write[wave_offset(id.z)+id.y*size+id.x]=wave_raw(m.hi.xyz,lo,footprint,m.right.xyz,m.up.xyz);
+ let footprint=select(0.25*exp2(f32(level)*2.0),0.0625,level==4u);
+ wave_cache_write[wave_offset(level)+texel.y*size+texel.x]=wave_raw(m.hi.xyz,lo,footprint,m.right.xyz,m.up.xyz);
 }
 // The fine wave cache's 64 m window centre: the eye, snapped to the window's own texels. Following the eye exactly,
 // its grid slid under the water with every move, so each frame resampled the waves at shifted points, and caustics,
@@ -301,8 +321,8 @@ fn water_fresnel(c:f32,eta:f32)->f32{
 fn scene_uv(p:vec3<f32>)->vec2<f32>{let z=dot(p,f.forward.xyz);if z<=0.1{return vec2<f32>(-1);}
  return vec2<f32>(dot(p,f.right.xyz)/(z*f.view.z*f.view.w),-dot(p,f.up.xyz)/(z*f.view.w))*0.5+0.5-f.temporal.xy/f.view.xy;}
 struct WaterRay {color:vec3<f32>,distance:f32,point:vec4<f32>,confidence:f32}
-fn screen_water_ray(origin:vec3<f32>,direction:vec3<f32>,fallback:vec3<f32>)->WaterRay{
- if f.quality.z<0.5{return WaterRay(fallback,0,vec4<f32>(0),0);}
+struct ScreenHit {pixel:vec2<i32>,distance:f32,point:vec4<f32>,confidence:f32}
+fn screen_ray_hit(origin:vec3<f32>,direction:vec3<f32>)->ScreenHit{
  var previous=0.08;var previous_gap=-1.0;
  for(var i=0u;i<14u;i++){
   let t=0.22*pow(1.75,f32(i));let p=origin+direction*t;let uv=scene_uv(p);if any(uv<=vec2<f32>(0.002))||any(uv>=vec2<f32>(0.998)){break;}
@@ -312,11 +332,17 @@ fn screen_water_ray(origin:vec3<f32>,direction:vec3<f32>,fallback:vec3<f32>)->Wa
    for(var j=0u;j<4u;j++){let mid=(lo+hi)*0.5;let point=origin+direction*mid;let u=scene_uv(point);coord=clamp(vec2<i32>(u*f.view.xy),vec2<i32>(0),vec2<i32>(f.view.xy)-1);let h=textureLoad(positions,coord,0);if dot(h.xyz,h.xyz)>0.01&&dot(point-h.xyz,f.forward.xyz)>0.0{hi=mid;}else{lo=mid;}}
    let h=textureLoad(positions,coord,0);let error=length(origin+direction*hi-h.xyz);let confidence=(1.0-smoothstep(max(0.25,hi*0.03),max(1.0,hi*0.15),error));
    let hit_uv=(vec2<f32>(coord)+.5)/f.view.xy;let edge=min(min(hit_uv.x,hit_uv.y),min(1.0-hit_uv.x,1.0-hit_uv.y));
-   if confidence>0.0{return WaterRay(textureLoad(shaded,coord,0).rgb,hi,h,confidence*smoothstep(.005,.06,edge));}
+   if confidence>0.0{return ScreenHit(coord,hi,h,confidence*smoothstep(.005,.06,edge));}
   }
   previous=t;previous_gap=select(-1.0,gap,dot(hit.xyz,hit.xyz)>0.01);
  }
- return WaterRay(fallback,0,vec4<f32>(0),0);
+ return ScreenHit(vec2<i32>(0),0,vec4<f32>(0),0);
+}
+fn screen_water_ray(origin:vec3<f32>,direction:vec3<f32>,fallback:vec3<f32>)->WaterRay{
+ if f.quality.z<0.5{return WaterRay(fallback,0,vec4<f32>(0),0);}
+ let hit=screen_ray_hit(origin,direction);
+ if hit.confidence<=0.0{return WaterRay(fallback,0,vec4<f32>(0),0);}
+ return WaterRay(textureLoad(shaded,hit.pixel,0).rgb,hit.distance,hit.point,hit.confidence);
 }
 // The offscreen continuation shares the canonical field and terrain material.
 // No screen-edge blend to primary pixels or a uniform deep-water rectangle.
@@ -338,7 +364,7 @@ fn refracted_bed_fallback(origin:vec3<f32>,direction:vec3<f32>,radial:vec3<f32>,
   t=clamp(t+gap/max(0.15,-dot(direction,sample.normal)),0.0,180.0);
  }
  let bed_height=sample.height+bed_offset;
- let slope=clamp(dot(sample.normal,radial),0.0,1.0);var albedo=vec3<f32>(0);if field_measured(){albedo=measured_surface_albedo(point,bed_height,slope,footprint);}else{albedo=terrain_albedo(sample.base,bed_height,slope,footprint,sample.grain);}
+ let slope=clamp(dot(sample.normal,radial),0.0,1.0);var albedo=vec3<f32>(0);if field_measured(){albedo=measured_surface_albedo(point,sample.address,bed_height,slope,footprint);}else{albedo=terrain_albedo(sample.address,bed_height,slope,footprint,sample.grain);}
  let ambient=vec3<f32>(0.21,0.27,0.34)*(0.3+0.7*sqrt(slope));
  // Direct light reuses the visibility resolved at the water surface pixel.
  var lit=sample.normal;if field_measured(){lit=normalize(lit-(field_material_bump-radial*dot(field_material_bump,radial)));}
@@ -355,7 +381,7 @@ fn field_water_bed(xy:vec2<i32>,ground:vec4<f32>,rd:vec3<f32>,refracted:vec3<f32
  return WaterRay(textureLoad(shaded,xy,0).rgb,min(depth/max(0.15,-dot(refracted,radial)),180.0),vec4<f32>(ground.xyz,water_level-depth),1.0);
 }
 // The water under the eye. The raw form is WATER_NONE over dry land, so nothing there is submerged.
-fn water_eye_raw()->f32{if !field_measured(){return f.planet.y;}return measured_water_level(page_pos(f.eye_hi.xyz,f.eye_lo.xyz),1.0);}
+fn water_eye_raw()->f32{return water_chart.charts[f.numeric.y].status.x;}
 fn water_eye_level()->f32{let level=water_eye_raw();return select(f.planet.y,level,level>WATER_NONE);}
 fn focus_from_curvature(curvature:vec3<f32>,depth:f32,width:f32)->f32{
  let d=min(depth,30.0)*0.2498;let determinant=(1.0+d*curvature.x)*(1.0+d*curvature.z)-d*d*curvature.y*curvature.y;
@@ -410,8 +436,10 @@ fn water(@builtin(global_invocation_id) id:vec3<u32>){
  if f.options.z<0.5{textureStore(water_out,xy,vec4<f32>(color,1));return;}
  let eye_radial=normalize(f.eye_hi.xyz+f.eye_lo.xyz);
  let eye_water=water_eye_raw();
- let at_eye=sea_wave(f.eye_hi.xyz,f.eye_lo.xyz-eye_radial*f.eye_hi.w,0.4).w*water_wave_scale(eye_water);
- var submerged=f.eye_hi.w<eye_water+at_eye;
+ // Outside the waterline band the eye is on the same side of every wave.
+ // The ten clamped ocean bands sum to <1.04 times wave height. The two
+ // normalized river layers sum to at most sqrt(2)*.125*3 times wave height.
+ var submerged=f.eye_hi.w<eye_water;
  // Classify the ray at the actual near plane. If the first visible interface
  // is a back face the ray exits water; a front face enters it. This also covers
  // a wave crossing the near plane, without a screen-wide underwater switch.
@@ -485,6 +513,9 @@ fn water(@builtin(global_invocation_id) id:vec3<u32>){
   if lw!=0u{if claimed<=0.0{water_coverage*=water_layer_coverage(water_layer_at(lw,at),max(0.002,t*2.0*f.view.w/f.view.y));}}
   else if entry!=0u{if page_water_texels(entry){if claimed<=0.0&&page_surface_read(entry,at.g,at.frac).w< -0.05{water_coverage=0.0;}}else if page_water(entry,at.face,at.g)<=WATER_NONE{water_coverage=0.0;}}
  }
+ // Dry pixels already have their final opaque colour. The next pass also
+ // uses alpha=1 to distinguish air without a visible interface from water.
+ if !submerged&&water_coverage<=0.0&&!mapped_hit{textureStore(water_out,xy,vec4<f32>(color,1.0));return;}
  let point=textureLoad(positions,xy,0);let floor_depth=water_eye_level()-point.w;
  let covered=water_coverage>0.0;
  // Surface geometry first: the single sunlight query below needs the wave

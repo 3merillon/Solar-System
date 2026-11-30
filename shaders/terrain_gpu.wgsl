@@ -31,6 +31,9 @@ struct TerrainState {
  // published height error, can reach the highest sea surface. Their indices
  // are copied into the second region of the bank (same patch order, compact).
  sea_count:atomic<u32>,sea_pad:vec3<u32>,node_slots:array<u32,4096>,
+ // Reverse map for the two vertex banks. Store the exact edge stitch mask used by the index draw.
+ // An entry for a retired node is ignored unless published_nodes still points back to it.
+ patch_lookup:array<u32,8192>,
 }
 @group(0) @binding(20) var<storage,read_write> terrain:TerrainState;
 @group(0) @binding(21) var<storage,read_write> vertex_owners:array<atomic<u32>>;
@@ -106,10 +109,11 @@ fn measured_mesh(key:vec3<i32>,level:u32,hi:vec3<f32>,lo:vec3<f32>,spacing:f32)-
 // the other face, and a token on the node's own face never saw that page arrive, which left a row of the mesh on coarse heights for good, 509 m off. A patch is smaller than its page, so a corner off a low edge still reads the page of its interior.
 // A root is the exception: all its corners are cube corners, so on faces 2 to 5 they read neither its own page nor two of its neighbours'. Its token is which of the six root pages are up.
 fn node_served(node:u32)->u32{if terrain.nodes[node].key.y==0u{var up=0u;for(var i=0u;i<6u;i++){if page_entry(0u,i,0u,vec2<u32>(0))!=0u{up|=1u<<i;}}return up;}let d=mesh_page_level(terrain.nodes[node].key.y);var token=0u;for(var i=0u;i<4u;i++){let c=face_chart(grid_key(node,(i&1u)*GRID,(i>>1u)*GRID));let entry=page_entry(0u,u32(c.x),d,vec2<u32>(c.yz+vec2<i32>(Q))/2u);token|=select((page_entry_level(entry)+1u)|((entry>>25u)&32u),0u,entry==0u)<<(6u*i);}return token;}
-fn radial_sample(key:vec3<i32>,level:u32)->Sample {var p=base_position(key);let spacing=f.planet.x*0.125*exp2(-f32(level));
+fn radial_sample_at(key:vec3<i32>,level:u32,base:Sample)->Sample {var p=base;let spacing=f.planet.x*0.125*exp2(-f32(level));
  var field=vec4<f32>(0);if field_measured(){field=measured_mesh(key,level,p.hi.xyz,p.lo.xyz,spacing);}else{field=field_mesh(p.hi.xyz,p.lo.xyz,spacing);}let h=field.w;let grad=field.xyz;
  let n=p.normal.xyz;p.hi.w=spacing;p.lo=vec4<f32>(p.lo.xyz+n*h,h);p.normal=vec4<f32>(normalize(n-(grad-n*dot(n,grad))*f.planet.x/(f.planet.x+h)),field_mesh_water);return p;
 }
+fn radial_sample(key:vec3<i32>,level:u32)->Sample{return radial_sample_at(key,level,base_position(key));}
 fn camera_height()->f32{let radial=normalize(f.eye_hi.xyz+f.eye_lo.xyz);let lo=f.eye_lo.xyz-radial*f.eye_hi.w;return field_unfiltered(f.eye_hi.xyz,lo);}
 // A box contains every old/new position and the complete Hermite trajectory.
 fn ordered_float(v:vec3<f32>)->vec3<u32>{let b=bitcast<vec3<u32>>(v);let sign_bit=vec3<u32>(0x80000000u);return select(b^sign_bit,~b,(b&sign_bit)!=vec3<u32>(0));}
@@ -529,9 +533,30 @@ fn gpu_hash_resolve(@builtin(global_invocation_id) id:vec3<u32>){if id.x>=terrai
 fn key_less(p:vec4<u32>,q:vec4<u32>)->bool{if p.x!=q.x{return p.x<q.x;}if p.z!=q.z{return p.z<q.z;}return p.w<q.w;}
 fn sample_owner(node:u32,xy:vec2<u32>,which:u32)->u32{if all(xy>vec2<u32>(0))&&all(xy<vec2<u32>(16)){return node*SAMPLES+xy.y*17u+xy.x;}let key=grid_key(node,xy.x,xy.y);let uv=on_face_key(key,terrain.nodes[node].key.x);var owner=node;for(var y=-1;y<=1;y+=2){for(var x=-1;x<=1;x+=2){let other=find_leaf(cube_key(terrain.nodes[node].key.x,uv.x+x,uv.y+y),which);let a=terrain.nodes[other].key.y;let b=terrain.nodes[owner].key.y;if a<b||(a==b&&select(other<owner,key_less(terrain.nodes[other].key,terrain.nodes[owner].key),field_measured())){owner=other;}}}let k=terrain.nodes[owner].key;let c=on_face_key(key,k.x);let shift=MAX_LEVEL-k.y;let global=vec2<u32>(c+vec2<i32>(Q))/2u;let local=(global>>vec2<u32>(shift))-k.zw*GRID;return owner*SAMPLES+min(16u,local.y)*17u+min(16u,local.x);}
 struct Basis { ids:vec4<u32>,weights:vec4<f32> }
-fn basis_for(key:vec3<i32>,which:u32)->Basis{let node=find_leaf(key,which);let k=terrain.nodes[node].key;let uv=on_face_key(key,k.x);let global=vec2<u32>(uv+vec2<i32>(Q))/2u;let step=1u<<(MAX_LEVEL-k.y);let whole=(global>>(vec2<u32>(MAX_LEVEL-k.y)))-k.zw*GRID;let fraction=vec2<f32>(global&vec2<u32>(step-1u))/f32(step);let q=vec2<f32>(whole)+fraction;let origin=vec2<i32>(floor(q));let mask=mask_for(node,which);if all(fraction==vec2<f32>(0))&&all(collapse(whole,mask)==whole){return Basis(vec4<u32>(sample_owner(node,whole,which)),vec4<f32>(1,0,0,0));}
- for(var y=max(0,origin.y-1);y<=min(15,origin.y+1);y++){for(var x=max(0,origin.x-1);x<=min(15,origin.x+1);x++){for(var t=0u;t<2u;t++){let raw=cell_triangle(u32(x),u32(y),t);let a=collapse(raw[0],mask);let b=collapse(raw[1],mask);let c=collapse(raw[2],mask);let af=vec2<f32>(a);let bf=vec2<f32>(b);let cf=vec2<f32>(c);let den=(bf.y-cf.y)*(af.x-cf.x)+(cf.x-bf.x)*(af.y-cf.y);if abs(den)<0.5{continue;}let w0=((bf.y-cf.y)*(q.x-cf.x)+(cf.x-bf.x)*(q.y-cf.y))/den;let w1=((cf.y-af.y)*(q.x-cf.x)+(af.x-cf.x)*(q.y-cf.y))/den;let w2=1.0-w0-w1;if min(w0,min(w1,w2))>=-0.00001{return Basis(vec4<u32>(sample_owner(node,a,which),sample_owner(node,b,which),sample_owner(node,c,which),0),vec4<f32>(max(vec3<f32>(0),vec3<f32>(w0,w1,w2)),0));}}}}
- atomicAdd(&terrain.overflow,1u);return Basis(vec4<u32>(node*SAMPLES),vec4<f32>(1,0,0,0));
+fn basis_index(node:u32,xy:vec2<u32>,which:u32,stitch:u32)->u32{
+ if stitch!=NONE{return xy.y*17u+xy.x;}
+ return sample_owner(node,xy,which);
+}
+fn basis_in_patch(key:vec3<i32>,node:u32,which:u32,stitch:u32)->Basis{
+ let k=terrain.nodes[node].key;let uv=on_face_key(key,k.x);
+ let global=vec2<u32>(uv+vec2<i32>(Q))/2u;let step=1u<<(MAX_LEVEL-k.y);
+ let whole=(global>>vec2<u32>(MAX_LEVEL-k.y))-k.zw*GRID;
+ let fraction=vec2<f32>(global&vec2<u32>(step-1u))/f32(step);
+ let q=vec2<f32>(whole)+fraction;let origin=vec2<i32>(floor(q));
+ // A stitched triangle stays within one cell of the patch boundary. Farther
+ // inside, only the containing cell can cover a point, except on a grid line
+ // where the barycentric tolerance may accept the preceding cell first.
+ let cell=fract(q);
+ let single=all(origin>=vec2<i32>(1))&&all(origin<=vec2<i32>(14))&&all(cell>vec2<f32>(.0001))&&all(cell<vec2<f32>(.9999));
+ let radius=select(1,0,single);
+ let first=max(vec2<i32>(0),origin-radius);let last=min(vec2<i32>(15),origin+radius);
+ var mask=0u;if any(first==vec2<i32>(0))||any(last==vec2<i32>(15)){if stitch==NONE{mask=mask_for(node,which);}else{mask=stitch;}}
+ if all(fraction==vec2<f32>(0))&&all(collapse(whole,mask)==whole){return Basis(vec4<u32>(basis_index(node,whole,which,stitch)),vec4<f32>(1,0,0,0));}
+ for(var y=first.y;y<=last.y;y++){for(var x=first.x;x<=last.x;x++){for(var t=0u;t<2u;t++){let raw=cell_triangle(u32(x),u32(y),t);let a=collapse(raw[0],mask);let b=collapse(raw[1],mask);let c=collapse(raw[2],mask);let af=vec2<f32>(a);let bf=vec2<f32>(b);let cf=vec2<f32>(c);let den=(bf.y-cf.y)*(af.x-cf.x)+(cf.x-bf.x)*(af.y-cf.y);if abs(den)<0.5{continue;}let w0=((bf.y-cf.y)*(q.x-cf.x)+(cf.x-bf.x)*(q.y-cf.y))/den;let w1=((cf.y-af.y)*(q.x-cf.x)+(af.x-cf.x)*(q.y-cf.y))/den;let w2=1.0-w0-w1;if min(w0,min(w1,w2))>=-0.00001{return Basis(vec4<u32>(basis_index(node,a,which,stitch),basis_index(node,b,which,stitch),basis_index(node,c,which,stitch),0),vec4<f32>(max(vec3<f32>(0),vec3<f32>(w0,w1,w2)),0));}}}}
+ atomicAdd(&terrain.overflow,1u);return Basis(vec4<u32>(select(node*SAMPLES,0u,stitch!=NONE)),vec4<f32>(1,0,0,0));
+}
+fn basis_for(key:vec3<i32>,which:u32)->Basis{
+ return basis_in_patch(key,find_leaf(key,which),which,NONE);
 }
 @compute @workgroup_size(64)
 fn gpu_snap_flags(@builtin(global_invocation_id) id:vec3<u32>){let node=id.x;if node>=NODE_CAP||terrain.phase!=2u||(terrain.nodes[node].flags&16u)==0u{return;}var source=node;var p=node;for(var j=0u;j<=MAX_LEVEL;j++){if (terrain.nodes[p].flags&2u)!=0u{source=p;break;}let parent=terrain.nodes[p].parent;if parent==NONE{break;}p=parent;}let goal=target_ancestor(node);if goal!=NONE{terrain.hidden[node]=select(0u,4u,transition_hidden(terrain.render_bounds[source],terrain.cache_bounds[goal]));}else{terrain.hidden[node]=0u;}}
@@ -619,7 +644,9 @@ fn gpu_bounds_finish(@builtin(global_invocation_id) id:vec3<u32>){let n=id.x;if 
  }
  terrain.node_slots[n]=slot;}
 @compute @workgroup_size(64)
-fn gpu_indices(@builtin(global_invocation_id) id:vec3<u32>){if id.x>=terrain.union_count*256u||terrain.phase!=2u{return;}let patch_index=id.x/256u;let cell=id.x%256u;let node=terrain.union_nodes[patch_index];let mask=mask_for(node,2u);for(var t=0u;t<2u;t++){let raw=cell_triangle(cell%16u,cell/16u,t);let slot=terrain.node_slots[node];for(var i=0u;i<3u;i++){let p=collapse(raw[i],mask);let v=vertex_map[terrain.build_bank*f.tier_a.y*SAMPLES+patch_index*SAMPLES+p.y*17u+p.x];index_write[terrain.build_bank*2u*f.tier_c.w+id.x*6u+t*3u+i]=v;if slot!=NONE{index_write[terrain.build_bank*2u*f.tier_c.w+f.tier_c.w+slot*1536u+cell*6u+t*3u+i]=v;}}}}
+fn gpu_indices(@builtin(global_invocation_id) id:vec3<u32>){if id.x>=terrain.union_count*256u||terrain.phase!=2u{return;}let patch_index=id.x/256u;let cell=id.x%256u;let node=terrain.union_nodes[patch_index];let mask=mask_for(node,2u);
+ if cell==0u{terrain.patch_lookup[terrain.build_bank*NODE_CAP+node]=(patch_index<<4u)|mask;}
+ for(var t=0u;t<2u;t++){let raw=cell_triangle(cell%16u,cell/16u,t);let slot=terrain.node_slots[node];for(var i=0u;i<3u;i++){let p=collapse(raw[i],mask);let v=vertex_map[terrain.build_bank*f.tier_a.y*SAMPLES+patch_index*SAMPLES+p.y*17u+p.x];index_write[terrain.build_bank*2u*f.tier_c.w+id.x*6u+t*3u+i]=v;if slot!=NONE{index_write[terrain.build_bank*2u*f.tier_c.w+f.tier_c.w+slot*1536u+cell*6u+t*3u+i]=v;}}}}
 @compute @workgroup_size(1)
 fn gpu_finish(){if terrain.phase==2u{if atomicLoad(&terrain.overflow)==0u{terrain.active_bank=terrain.build_bank;indirect[12]=terrain.union_count*1536u;indirect[13]=1u;indirect[14]=terrain.active_bank*2u*f.tier_c.w;indirect[15]=0u;indirect[16]=0u;indirect[36]=atomicLoad(&terrain.sea_count)*1536u;indirect[37]=1u;indirect[38]=terrain.active_bank*2u*f.tier_c.w+f.tier_c.w;indirect[39]=0u;indirect[40]=0u;terrain.epochs+=1u;terrain.reserved[1].y=bitcast<u32>(clock_now());terrain.reserved[1].w=terrain.union_count;for(var i=0u;i<terrain.union_count;i++){terrain.published_nodes[i]=terrain.union_nodes[i];}indirect[20]=(terrain.union_count*SAMPLES+63u)/64u;indirect[21]=1u;indirect[22]=1u;}else{terrain.denied+=1u;terrain.leaf_count=0u;for(var i=0u;i<NODE_CAP;i++){let flags=terrain.nodes[i].flags;terrain.nodes[i].flags=(flags&~20u)|((flags&32u)>>3u)|((flags&2u)<<3u);if (flags&32u)!=0u{terrain.leaf_count+=1u;}}}terrain.phase=0u;terrain.reserved[1].z=1u;}
  let previous=projected_frame;projected_frame=f;projected_frame.lod.x=clock_now();terrain.alpha=clamp(morph_elapsed(clock_now(),bitcast<f32>(terrain.reserved[1].y))/0.14,0.0,1.0);

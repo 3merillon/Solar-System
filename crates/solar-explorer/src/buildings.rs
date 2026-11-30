@@ -49,15 +49,11 @@ impl Buildings {
         let sources = urban.sources.clone();
         let points = urban.points.clone();
         let refs = g.buffer(
-            "GPU building vertex references",
-            ((POINTS * 2 + FEATURES * 4) * 6 + 2048 * 32 * 6) * 8,
+            "GPU building quad references",
+            (POINTS * 2 + FEATURES * 4) * 4,
             U::STORAGE,
         );
-        let support = g.buffer(
-            "GPU building foundations",
-            FEATURES * 16,
-            U::STORAGE | U::COPY_SRC,
-        );
+        let support = urban.support.clone();
         let previous_support = g.buffer(
             "previous building foundations",
             FEATURES * 16,

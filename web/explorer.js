@@ -13,7 +13,7 @@ const updateCredits=installCredits($('attribution'));
 let solar=null,engine,camera,flight,paused=params.has('test'),time=0,last=performance.now(),speed=100,keys=new Set(),look=false,ready=false,lastStats=0;
 const renderClock=new RenderClock();
 function setCamera(value){flight=new Flight(value);camera=flight.camera;}
-function step(dt=1/60){return engine.render(camera.flat(),dt,time,solar?solar.packet():undefined,solar?solar.trails():undefined,solar?solar.probe():undefined);}
+function step(dt=1/60){if(!engine.canRender())return false;return engine.render(camera.flat(),dt,time,solar?solar.packet():undefined,solar?solar.trails():undefined,solar?solar.probe():undefined);}
 function snapshot(){return {version:1,settings:JSON.parse(engine.settings()),camera,mode:'flight',time,animation:JSON.parse(engine.animation())};}
 // Poll the renderer until every deferred feature exists; explorerReady (the
 // regression tools' gate) means the complete renderer, not the first image.
@@ -116,7 +116,7 @@ function syncQualityUi(s){
  $('render-scale').value=String(s.render_scale);$('cloud-far-scale').value=String(s.cloud_far_scale);
  $('cloud-far-distance').value=s.cloud_far_distance;$('cloud-far-distance-value').textContent=(s.cloud_far_distance/1000).toFixed(0)+' km';
  $('cloud-refresh').value=s.cloud_refresh;$('cloud-refresh-value').textContent=s.cloud_refresh===1?'every texel each frame':`1/${s.cloud_refresh} per frame`;
- $('shadows').checked=s.shadows;$('water-reflections').checked=s.water_reflections;$('bloom').checked=s.bloom;$('lens-flare').checked=s.lens_flare;$('auto-exposure').checked=s.auto_exposure;
+ $('contact-shadows').checked=s.contact_shadows;$('contact-shadows').disabled=!s.shadows; $('shadows').checked=s.shadows;$('water-reflections').checked=s.water_reflections;$('bloom').checked=s.bloom;$('lens-flare').checked=s.lens_flare;$('auto-exposure').checked=s.auto_exposure;
  $('spacecraft-camera').checked=s.spacecraft_camera;
  const ev=Math.log2(s.exposure/1.3);$('camera-ev').value=String(ev);$('camera-ev-value').textContent=ev.toFixed(2)+' EV';
  if($('solar-star-adapt'))$('solar-star-adapt').disabled=s.spacecraft_camera;
@@ -128,7 +128,7 @@ $('render-scale').onchange=()=>configure({render_scale:Number($('render-scale').
 $('cloud-far-scale').onchange=()=>configure({cloud_far_scale:Number($('cloud-far-scale').value)}).catch(fail);
 $('cloud-far-distance').oninput=()=>configure({cloud_far_distance:Number($('cloud-far-distance').value)}).catch(fail);
 $('cloud-refresh').oninput=()=>configure({cloud_refresh:Number($('cloud-refresh').value)}).catch(fail);
-for(const [id,key] of [['shadows','shadows'],['water-reflections','water_reflections'],['bloom','bloom'],['lens-flare','lens_flare'],['auto-exposure','auto_exposure'],['spacecraft-camera','spacecraft_camera']])$(id).onchange=()=>configure({[key]:$(id).checked}).catch(fail);
+for(const [id,key] of [['shadows','shadows'],['contact-shadows','contact_shadows'],['water-reflections','water_reflections'],['bloom','bloom'],['lens-flare','lens_flare'],['auto-exposure','auto_exposure'],['spacecraft-camera','spacecraft_camera']])$(id).onchange=()=>configure({[key]:$(id).checked}).catch(fail);
 for(const [id,key] of [['shadow-steps','shadow_steps'],['shadow-cascades','shadow_cascades'],['atmosphere-steps','atmosphere_steps'],['water-bands','water_bands'],['relief-steps','relief_steps']])$(id).oninput=()=>configure({[key]:Number($(id).value)}).catch(fail);
 $('camera-ev').oninput=()=>configure({exposure:1.3*2**Number($('camera-ev').value)}).catch(fail);
 $('profile-quality').oninput=()=>configure({profile_quality:Number($('profile-quality').value)}).catch(fail);

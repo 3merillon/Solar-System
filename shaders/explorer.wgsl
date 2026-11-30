@@ -26,7 +26,7 @@ struct Frame {
  sky_low:vec4<f32>, // the sky at the horizon
  sky_high:vec4<f32>, // the sky at the zenith
  cover:vec4<f32>, // ground cover: on, reach (m), density, unused
- starlight:vec4<f32>, // the colour of the system star's light against the Sun's (crates/solar-core/src/stars.rs), 1 for Sol
+ starlight:vec4<f32>, // xyz colour of the system star relative to Sol; w near contact shadows enabled
  temporal:vec4<f32>,
 }
 struct Sample { hi:vec4<f32>,lo:vec4<f32>,normal:vec4<f32> }
@@ -453,8 +453,8 @@ fn sky(rd:vec3<f32>)->vec3<f32> {
  let sun=sun_disk(rd);
  return (blue*day+sunset)*exp(-height/f.atmosphere.w)+sun;
 }
-fn terrain_albedo(base_lo:vec3<f32>,height:f32,slope:f32,footprint:f32,grain:f32)->vec3<f32>{
- let macro_noise=noise_gradient(f.eye_hi.xyz,base_lo,128.0,bitcast<u32>(f.geo.z)+37u).w*filter_weight(128.0,footprint)*0.6+noise_gradient(f.eye_hi.xyz,base_lo,262144.0,bitcast<u32>(f.geo.z)+39u).w*filter_weight(262144.0,footprint)*0.4;
+fn terrain_albedo(address:SurfaceAddress,height:f32,slope:f32,footprint:f32,grain:f32)->vec3<f32>{
+ let macro_noise=noise_value(address.hi,address.lo,128.0,bitcast<u32>(f.geo.z)+37u)*filter_weight(128.0,footprint)*0.6+noise_value(address.hi,address.lo,262144.0,bitcast<u32>(f.geo.z)+39u)*filter_weight(262144.0,footprint)*0.4;
  let strata=0.5+0.5*sin(height*0.14+macro_noise*3.0)*exp(-footprint*0.035);let lithology=0.5+0.5*macro_noise;
  if f.solar.w>0.5{
   var colour=mix(vec3<f32>(.15,.16,.18),vec3<f32>(.40,.39,.37),lithology);
@@ -483,8 +483,8 @@ fn shade_prepare(id:vec3<u32>)->ShadePoint{
  // patch level, publication clock and normal interpolation. Geometry still
  // moves normally and remains available in the separate position diagnostic.
  let footprint=max(0.008,length(p.xyz)*2.0*f.view.w/f.view.y/max(0.15,abs(dot(radial,r))));
- let detail=surface_detail_sample(p.xyz,footprint);let base_lo=detail.base;let grain=detail.grain;let n=detail.normal;
- let slope=clamp(dot(n,radial),0.0,1.0);var albedo=vec3<f32>(0);if field_measured(){albedo=measured_surface_albedo(p.xyz,detail.height,slope,footprint);}else{albedo=terrain_albedo(base_lo,p.w,slope,footprint,grain);}let wet=exp(-abs(p.w-f.planet.y)/2.0);
+ let detail=surface_detail_sample(p.xyz,footprint);let n=detail.normal;
+ let slope=clamp(dot(n,radial),0.0,1.0);var albedo=vec3<f32>(0);if field_measured(){albedo=measured_surface_albedo(p.xyz,detail.address,detail.height,slope,footprint);}else{albedo=terrain_albedo(detail.address,p.w,slope,footprint,detail.grain);}let wet=exp(-abs(p.w-f.planet.y)/2.0);
  var lit=n;if field_measured(){lit=normalize(n-(field_material_bump-radial*dot(field_material_bump,radial)));}
  let road=urban_road(f.eye_hi.xyz,f.eye_lo.xyz+p.xyz+f.eye_tail.xyz,footprint);albedo=mix(albedo,road.rgb,road.a);lit=normalize(mix(lit,n,road.a));
  let direct=max(0.0,dot(lit,f.sun.xyz));var cover=vec2<f32>(0);if !field_measured(){cover=sc_ground_cover(p.xyz,p.w,slope,footprint);}
@@ -509,7 +509,12 @@ fn shade(@builtin(global_invocation_id) id:vec3<u32>){
  // Back-facing bare ground skips the whole visibility query; the result is
  // exactly the same colour because every direct term is multiplied by zero.
  var visibility=SunVisibility(0.0,1.0,0.0);
- if s.direct>0.0||s.cover.x>0.0||sf.control.y>0.0{visibility=sunlight_ground(s.p.xyz,s.n,s.footprint,s.height);}
+ if s.direct>0.0||s.cover.x>0.0||sf.control.y>0.0{
+  visibility=sunlight_ground(s.p.xyz,s.n,s.footprint,s.height);
+  if field_water_here<0.5&&(f.options.z<0.5||s.p.w>=f.planet.y){
+   visibility.solid=sun_contact(s.xy,s.p.xyz,s.n,false,visibility);
+  }
+ }
  shade_finish(s,visibility);
 }
 // First-image shading while the shadow programs compile: fully lit.
@@ -527,6 +532,26 @@ fn optical(rd:vec3<f32>)->vec2<f32>{let n=normalize(f.eye_hi.xyz+f.eye_lo.xyz);l
 fn aerial(rd:vec3<f32>,limit:f32,color:vec3<f32>)->vec3<f32>{
  let shell=sphere(rd,f.atmosphere.x);let start=max(0.0,shell.x);let end=min(shell.y,limit);if end<=start{return color;}
  let steps=max(1u,u32(f.quality.x));let ds=(end-start)/f32(steps);var T=vec3<f32>(1);var light=vec3<f32>(0);let mu=dot(rd,f.sun.xyz);let phase=0.75*(1.0+mu*mu);let beta=f.atmosphere_beta.xyz;
+ // Every sample is inside the outer sphere. Its projection on the sun direction is
+ // affine along the ray, so the endpoints bound that projection for the entire path.
+ // Allow for f32 cancellation when a distant camera looks across the terminator.
+ let radius=f.planet.x+f.atmosphere.x;
+ let margin=4e-6*(abs(f.planet.x+f.eye_hi.w)+end+radius);
+ let eye_sun=dot(f.eye_hi.xyz+f.eye_lo.xyz,f.sun.xyz);
+ let full_day=eye_sun+min(start*mu,end*mu)>0.04*radius+margin;
+ let full_night=eye_sun+max(start*mu,end*mu)< -0.08*radius-margin;
+ if full_day||full_night{
+  // With a constant source the scattering sum telescopes to source*(1-T).
+  // Keep the original midpoint densities and exponentiate their optical depth once.
+  var density_sum=0.0;
+  for(var i=0u;i<steps;i++){
+   let p=f.eye_hi.xyz+(f.eye_lo.xyz+rd*(start+(f32(i)+0.5)*ds));
+   density_sum+=exp(-max(0.0,length(p)-f.planet.x)/f.atmosphere.y);
+  }
+  let transmission=exp(-beta*(density_sum*ds));
+  let source=select(vec3<f32>(0),f.air_scatter.xyz*phase,full_day);
+  return color*transmission+(1.0-transmission)*source;
+ }
  for(var i=0u;i<steps;i++){let p=f.eye_hi.xyz+(f.eye_lo.xyz+rd*(start+(f32(i)+0.5)*ds));let h=max(0.0,length(p)-f.planet.x);let radial=normalize(p);let day=smoothstep(-0.08,0.04,dot(radial,f.sun.xyz));let density=exp(-h/f.atmosphere.y);let tr=exp(-beta*density*ds);light+=T*(1.0-tr)*f.air_scatter.xyz*phase*day;T*=tr;}
  return color*T+light;
 }
@@ -544,7 +569,7 @@ fn composite(@builtin(global_invocation_id) id:vec3<u32>){if any(id.xy>=vec2<u32
  // submerged bed, replaced by the water pass as soon as it exists.
  if (f.tier_d.w&1u)!=0u&&!background{let bed=textureLoad(positions,xy,0);let depth=f.planet.y-bed.w;if depth>0.0{let up=normalize(f.eye_hi.xyz+f.eye_lo.xyz+bed.xyz);let light=0.2+0.8*max(0.0,dot(up,f.sun.xyz));color=mix(color,vec3<f32>(0.01,0.045,0.075)*light,1.0-exp(-depth*0.1));}}
  if f.options.x>0.5&&!submerged {let lut_trans=exp(-optical(rd).x*f.atmosphere_beta.x);color=aerial(rd,limit,color)*mix(0.94,1.0,lut_trans);}
- if f.options.y>0.5 && !submerged {let size=textureDimensions(clouds);let q=(vec2<f32>(id.xy)+0.5)/f.view.xy*vec2<f32>(size)-0.5;let base=vec2<i32>(floor(q));let frac=fract(q);var sum=vec4<f32>(0);var weight=0.0;var depthMoment=0.0;
+ if f.options.y>0.5 && !submerged && cloud_reconstruction_needed(limit){let size=textureDimensions(clouds);let q=(vec2<f32>(id.xy)+0.5)/f.view.xy*vec2<f32>(size)-0.5;let base=vec2<i32>(floor(q));let frac=fract(q);var sum=vec4<f32>(0);var weight=0.0;var depthMoment=0.0;
   for(var y=0;y<2;y++){for(var x=0;x<2;x++){let coord=clamp(base+vec2<i32>(x,y),vec2<i32>(0),vec2<i32>(size)-1);let g=textureLoad(cloud_guide,coord,0);let w=select(1.0-frac.x,frac.x,x==1)*select(1.0-frac.y,frac.y,y==1);if cloud_guide_matches(g,limit){let c=textureLoad(clouds,coord,0);sum+=c*w;weight+=w;depthMoment+=w*g.w;}}}
   // Missing neighbours at a ridge belong to another depth. Reconstruct
   // their share along this ray with the same quadrature as the cloud pass.

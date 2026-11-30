@@ -6,6 +6,9 @@ const SUN_CASCADES:u32=6u;
 // and a coarse height that omits the per-level live bands (field_live_bands).
 const SUN_HEIGHT_LEVELS:u32=9u;
 fn sun_height_size()->i32{return i32(f.tier_b.z);}
+// All allocation tiers use power-of-two toroidal height maps (256 or 512).
+// The low bits wrap negative chart cells as well as positive ones.
+fn sun_height_wrap(cell:vec2<i32>)->vec2<i32>{return cell&vec2<i32>(sun_height_size()-1);}
 struct SunFrame {
  right:vec4<f32>, up:vec4<f32>,
  centers:array<vec4<f32>,6>, // camera-relative snapped light center, half extent
@@ -75,7 +78,7 @@ fn sun_height_cell(cell:vec2<i32>,frac:vec2<f32>,eye:vec2<f32>,level:u32)->vec3<
  let step=sun_height_step(level);let delta=abs(vec2<f32>(cell)+frac-vec2<f32>(sun_height_window(eye,step)));
  if max(delta.x,delta.y)>f32(sun_height_size()/2-3){return vec3<f32>(0,0,-1);}
  var h=vec2<f32>(0);
- for(var y=0;y<2;y++){for(var x=0;x<2;x++){let c=cell+vec2<i32>(x,y);let xy=(c%vec2<i32>(sun_height_size())+vec2<i32>(sun_height_size()))%vec2<i32>(sun_height_size());
+ for(var y=0;y<2;y++){for(var x=0;x<2;x++){let c=cell+vec2<i32>(x,y);let xy=sun_height_wrap(c);
   h+=textureLoad(sun_heights,xy,i32(level),0).xy*(select(1.0-frac.x,frac.x,x==1)*select(1.0-frac.y,frac.y,y==1));
  }}
  return vec3<f32>(h,step);
@@ -164,7 +167,7 @@ fn sun_ray_cell(c:SunChart,offset:vec2<f32>,st:f32)->SunCell{
  let hs=c.hi/st;let fh=floor(hs);let rel=(hs-fh)+(c.lo+offset)/st;let fl=floor(rel);
  return SunCell(vec2<i32>(fh)+vec2<i32>(fl),rel-fl);
 }
-fn sun_block_maxima(cell:vec2<i32>,level:u32)->vec4<f32>{let n=vec2<i32>(sun_height_size());return textureLoad(sun_maxima,((cell%n)+n)%n,i32(level),0);}
+fn sun_block_maxima(cell:vec2<i32>,level:u32)->vec4<f32>{return textureLoad(sun_maxima,sun_height_wrap(cell),i32(level),0);}
 // Along x(w) = x + v w from a point inside the box [lo, hi]: the w at which it leaves.
 fn sun_box_exit(x:vec2<f32>,v:vec2<f32>,lo:vec2<f32>,hi:vec2<f32>)->f32{
  var w=1e30;
@@ -450,17 +453,18 @@ fn sun_props(p:vec3<f32>,normal:vec3<f32>)->f32{
   if level+1u<cascades&&edge>0.75{return mix(a,sun_prop_level(p,normal,level+1u),smoothstep(0.75,0.98,edge));}return a;
  }return 1.0;
 }
-fn sun_rock_resolution(p:vec3<f32>,radius:f32)->f32{
+// xy: extents of the two maps; z: their blend; w: weight at the last map's edge.
+// Every rock-size bin at this receiver uses the same pair of cascades.
+fn sun_rock_cascades(p:vec3<f32>)->vec4<f32>{
  let cascades=min(SUN_CASCADES,u32(sf.quality.x));
  for(var level=0u;level<cascades;level++){
   let q=sun_project(p,level);let edge=max(abs(q.x),abs(q.y));
   if edge>=0.98||q.z<=0.0||q.z>=1.0{continue;}
-  let a=smoothstep(0.2,0.6,radius*f32(f.tier_b.x)*0.5/sf.centers[level].w);
-  if level+1u==cascades{return a*(1.0-smoothstep(0.65,0.97,length(q.xy)));}
-  let b=smoothstep(0.2,0.6,radius*f32(f.tier_b.x)*0.5/sf.centers[level+1u].w);
-  return mix(a,b,smoothstep(0.75,0.98,edge));
+  let extent=sf.centers[level].w;
+  if level+1u==cascades{return vec4<f32>(extent,extent,0.0,1.0-smoothstep(0.65,0.97,length(q.xy)));}
+  return vec4<f32>(extent,sf.centers[level+1u].w,smoothstep(0.75,0.98,edge),1.0);
  }
- return 0.0;
+ return vec4<f32>(1,1,0,0);
 }
 // Cloud profile sampling is supplied by sun_clouds.wgsl.
 struct SunVisibility {solid:f32,cloud:f32,unresolved:f32}
@@ -499,6 +503,111 @@ fn sunlight_ground(p:vec3<f32>,normal:vec3<f32>,footprint:f32,height:f32)->SunVi
  return sunlight_at(p,p+radial*(height-sc_radial_height(p)),normal,footprint,height,sqrt(max(0.0,1.0-up*up))/up);
 }
 fn sun_direct(s:SunVisibility)->f32{return s.solid*s.cloud;}
+
+// Close sun contact on visible opaque geometry. Inverse view depth varies linearly along
+// the projected ray. Stepping along its major pixel axis works even with the sun behind
+// the camera or on its horizon, without projecting a point at infinity.
+fn sun_contact(xy:vec2<i32>,p:vec3<f32>,normal:vec3<f32>,leaf:bool,visibility:SunVisibility)->f32{
+ let depth=dot(p,f.forward.xyz);
+ if f.starlight.w<0.5||depth<=0.1||depth>=160.0||sf.control.y==7.0{return visibility.solid;}
+ let strength=select(0.55,mix(0.16,0.40,smoothstep(-0.25,0.45,dot(normal,f.sun.xyz))),leaf)
+   *(1.0-smoothstep(64.0,160.0,depth));
+ // Contact and the geometric shadow describe the same blocker. Only a darker contact
+ // can contribute. The cloud factor still attenuates the resulting direct light once.
+ if visibility.solid<=1.0-strength||visibility.cloud<=0.001{return visibility.solid;}
+ let reach=min(2.0,depth*0.45); // keeps both ray endpoints in front of the near plane
+ let end=camera_clip(p+f.sun.xyz*reach);
+ let center=vec2<f32>(xy)+0.5;
+ let delta=(end.xy/end.w*vec2<f32>(0.5,-0.5)+0.5)*f.view.xy-center;
+ let span=max(abs(delta.x),abs(delta.y));
+ if span<1.0{return visibility.solid;}
+ let dir=delta/span;
+ let inverse_slope=(1.0/end.w-1.0/depth)/span;
+ let pixel_metres=depth*2.0*f.view.w/f.view.y;
+ let bias=max(0.002,0.18*pixel_metres);
+ let receiver_plane=select(normal,-normal,dot(normal,f.sun.xyz)<0.0);
+ var occlusion=0.0;
+ for(var i=1u;i<=10u;i++){
+  let step=f32(i);if step>span{break;}
+  let pixel=vec2<i32>(floor(center+dir*step));
+  let edge=min(vec2<f32>(pixel)+0.5,f.view.xy-(vec2<f32>(pixel)+0.5));
+  if min(edge.x,edge.y)<=0.0{break;}
+  let blocker=textureLoad(positions,pixel,0).xyz;
+  let z=dot(blocker,f.forward.xyz);
+  let gap=1.0/(1.0/depth+step*inverse_slope)-z;
+  let thickness=clamp(depth*0.006,0.025,0.22);
+  if z<=0.1||gap<=bias||gap>=select(thickness,0.51,depth<24.0){continue;}
+  // The smoothstep below is exactly zero on this side of the receiver.
+  // Coplanar terrain is common; it needn't fetch the material tag.
+  let plane_height=dot(blocker-p,receiver_plane);
+  if plane_height<=bias{continue;}
+  let tag=textureLoad(normals,pixel,0).w;
+  let pebble=tag<= -128.0&&tag>= -192.0&&depth<24.0;
+  var window=select(thickness,min(0.032,thickness),tag<= -102.0&&tag> -103.0);
+  if pebble{window=max(window,(-tag-128.0)/128.0*dot(normalize(blocker),f.forward.xyz)+bias);}
+  if gap>=window{continue;}
+  // Samples which merely round onto the receiver's own plane cannot shadow it.
+  let above=smoothstep(bias,bias*3.0,plane_height);
+  let soft=select(window*0.5,max(window-bias*2.0,window*0.5),pebble);
+  let hit=above*smoothstep(bias,2.0*bias,gap)*(1.0-smoothstep(soft,window,gap));
+  let fade=smoothstep(0.0,8.0,min(edge.x,edge.y))*(1.0-smoothstep(0.65,1.0,step/min(11.0,span)));
+  occlusion=max(occlusion,hit*fade);
+  if occlusion>=1.0{break;}
+ }
+ // Near the ground a blade's shadow spans tens of pixels. March a finite
+ // length toward the Sun in screen space as well as the adjacent contact
+ // texels above. The G-buffer already contains the displaced blades, gaps
+ // between leaves, and the first visible surfaces of individual stones.
+ let foliage_reach=min(reach,1.65);
+ let near=1.0-smoothstep(12.0,24.0,length(p));
+ // Every extended hit is at most 0.78*near. A darker adjacent contact or
+ // shadow-map result already determines the outgoing direct light.
+ let extended_max=0.78*near;
+ if !leaf&&span>10.0&&occlusion<extended_max&&visibility.solid>1.0-strength*extended_max{
+  // Clip coordinates are affine along the light segment, including jitter.
+  // Perform the perspective divide at each tap; the camera transforms are shared.
+  let start_clip=camera_clip(p);
+  let clip_axis=(end.xyw-start_clip.xyw)*(foliage_reach/reach);
+  let march=8u;
+  for(var i=0u;i<march;i++){
+   let t=(f32(i)+0.5)/f32(march);
+   let clip=start_clip.xyw+clip_axis*t;
+   let sample_xy=(clip.xy/clip.z*vec2<f32>(0.5,-0.5)+0.5)*f.view.xy;
+   let edge=min(sample_xy,f.view.xy-sample_xy);
+   if min(edge.x,edge.y)<=0.0{break;}
+   let pixel=vec2<i32>(sample_xy);
+   let tag=textureLoad(normals,pixel,0).w;
+   let pebble=tag<= -128.0&&tag>= -192.0;
+   let stone=tag== -103.0||pebble;
+   if !stone&&(tag> -102.0||tag<= -103.0){continue;}
+   let front=textureLoad(positions,pixel,0).xyz;
+   var offset=front-p;
+   if pebble{
+    // The light ray may pass inside an opaque stone behind its first visible
+    // face. Find the closest point along its short, measured camera-ray chord.
+    let view=normalize(front);let across=view-f.sun.xyz*dot(view,f.sun.xyz);
+    let advance=clamp(-dot(offset,across)/max(dot(across,across),1.e-5),0.0,(-tag-128.0)/128.0);
+    offset+=view*advance;
+   }
+   let along=dot(offset,f.sun.xyz);let height=dot(offset,receiver_plane);
+   let caster_reach=select(foliage_reach,min(.65,foliage_reach),stone);
+   if along<=0.0||along>=caster_reach||height<=bias{continue;}
+   // A thin two-sided surface can fall either side of the sampled ray.
+   // Filter the perpendicular error in metres using its projected pixel
+   // and bounded march spacing. Reject lifted foreground beyond that tube.
+   let error=length(offset-f.sun.xyz*along);
+   // A centimetre-scale stone needs a narrower tolerance than a leaf spray.
+   // A distant foreground rock appearing at the same pixel cannot pass this
+   // world-space distance check. It keeps the existing adjacent-texel trace.
+   let width=select(clamp(pixel_metres*1.4+foliage_reach/(2.0*f32(march)),0.023,0.085),
+                    clamp(pixel_metres*1.4+.012,.012,.038),stone);
+   let hit=(1.0-smoothstep(width*0.18,width,error))*smoothstep(bias,bias*3.0,height);
+   let fade=(1.0-smoothstep(0.55*caster_reach,caster_reach,along))*smoothstep(0.0,8.0,min(edge.x,edge.y));
+   occlusion=max(occlusion,0.78*hit*fade*near);
+  }
+ }
+ return min(visibility.solid,1.0-strength*occlusion);
+}
 fn sun_diagnostic(color:vec3<f32>,s:SunVisibility)->vec3<f32>{
  if sf.control.y==1.0{return vec3<f32>(s.solid);}if sf.control.y==2.0{return vec3<f32>(s.cloud);}if sf.control.y==3.0{return vec3<f32>(s.unresolved,1.0-s.unresolved,0);}
  if sf.control.y==4.0{return vec3<f32>(s.solid,s.cloud,s.unresolved);}if sf.control.y==7.0{return vec3<f32>(s.solid,s.unresolved,0);}return color;

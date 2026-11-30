@@ -7,18 +7,18 @@ import {buildingSources} from '../web/field/buildings.js';
 import {earthBrowser,tileServer} from './Earth-Test-Lib.mjs';
 import {runFrames,capture} from './Explorer-Test-Lib.mjs';
 
-const dir=process.argv[2]||'evidence/local/scenery-appearance';
+const [dir='evidence/local/scenery-appearance',web='web']=process.argv.slice(2);
 await mkdir(dir,{recursive:true});
 const W=800,H=450;
 const dot=(a,b)=>a.reduce((sum,x,i)=>sum+x*b[i],0);
 const add=(a,b,scale)=>a.map((x,i)=>x+scale*b[i]);
 const half=n=>(n&32768?-1:1)*((n>>10&31)===0?(n&1023)*2**-24:(1+(n&1023)/1024)*2**((n>>10&31)-15));
-const server=await tileServer({port:5267});
+const server=await tileServer({port:5267,web});
 let b;
 try{
  b=await earthBrowser(dir,server,{width:W,height:H,quality:'high'});
  const path=Object.assign([[2000,2000],[2040,2000],[2040,2022],[2000,2022]],{closed:true});
- const tile={z:14,x:8802,y:5373,layers:{building:{extent:4096,features:[{id:37,properties:{height:3.5,'building:colour':'#ddddcc'},paths:[path]}]}}};
+ const tile={z:14,x:8802,y:5373,layers:{building:{extent:4096,features:[{id:37,properties:{height:3.5,'building:material':'plaster','roof:shape':'flat','building:colour':'#ddddcc'},paths:[path]}]}}};
  const data=buildingSources([tile]);const f=new Float32Array(data.records);
  const points=new Float32Array(data.points),flags=new Uint32Array(data.points);
  const edge=[0,1,2,3].find(i=>flags[4*i+3]===2);assert.ok(edge!==undefined);

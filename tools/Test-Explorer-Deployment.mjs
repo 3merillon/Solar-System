@@ -18,7 +18,7 @@ try{
   await new Promise(ok=>server.listen(0,'127.0.0.1',ok));url=`http://127.0.0.1:${server.address().port}/`;
  }
  const report={url,assets:[],browser:null};
- for(const [path,type] of [['','text/html'],['explorer.js','javascript'],['credits.js','javascript'],['game-input.js','javascript'],['flight.js','javascript'],['touch.js','javascript'],['quality.js','javascript'],['worker-client.js','javascript'],['render-worker.js','javascript'],['gpu-startup.js','javascript'],['explorer.css','text/css'],['pkg/solar_explorer.js','javascript'],['pkg/solar_explorer_bg.wasm','application/wasm'],['pkg/explorer-manifest.json','application/json']]){
+ for(const [path,type] of [['','text/html'],['explorer.js','javascript'],['credits.js','javascript'],['game-input.js','javascript'],['flight.js','javascript'],['touch.js','javascript'],['quality.js','javascript'],['worker-client.js','javascript'],['render-worker.js','javascript'],['space-assets.js','javascript'],['gpu-startup.js','javascript'],['explorer.css','text/css'],['pkg/solar_explorer.js','javascript'],['pkg/solar_explorer_bg.wasm','application/wasm'],['pkg/explorer-manifest.json','application/json']]){
   const response=await fetch(new URL(path,url));assert.equal(response.status,200,`${path}: HTTP ${response.status}`);assert.ok(response.headers.get('content-type')?.includes(type),`${path}: wrong MIME type`);
   const bytes=Buffer.from(await response.arrayBuffer());assert.ok(bytes.length>0);
   if(path.endsWith('.wasm'))assert.ok(WebAssembly.validate(bytes));

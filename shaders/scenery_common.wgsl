@@ -217,7 +217,10 @@ fn scenery_shade(@builtin(global_invocation_id) id:vec3<u32>){
  // Surfaces facing away from the sun receive no direct light; skip their visibility query. The highlight is gated the
  // same way, which removes a physically wrong glint on back-facing bark and stone.
  var visibility=SunVisibility(0.0,1.0,0.0);
- if direct>0.0||through>0.0||sf.control.y>0.0{visibility=sunlight(p,n,max(0.01,length(p)*2.0*f.view.w/f.view.y));}
+ if direct>0.0||through>0.0||sf.control.y>0.0{
+  visibility=sunlight(p,n,max(0.01,length(p)*2.0*f.view.w/f.view.y));
+  visibility.solid=sun_contact(xy,p,n,leaf,visibility);
+ }
  let horizon=sun_direct(visibility);
  let wet=select(1.0,0.65,sc_radial_height(p)<f.planet.y+0.5&&f.solar.w<0.5);
  let view=normalize(-p);let half_vector=normalize(view+f.sun.xyz);let roughness=clamp(material.a*wet,0.3,1.0);let specular=pow(max(0.0,dot(n,half_vector)),mix(96.0,6.0,roughness))*0.035*(1.0-roughness*0.7)*horizon*select(0.0,1.0,direct>0.0);
@@ -227,6 +230,11 @@ fn scenery_shade(@builtin(global_invocation_id) id:vec3<u32>){
  if leaf&&field_measured()&&f.solar.w<0.5{let under=surface_address(p);body*=clamp(measured_albedo(under.hi,under.lo,48.0)*1.4/vec3<f32>(0.037,0.09,0.018),vec3<f32>(0.4),vec3<f32>(1.6));}
  let ambient=vec3<f32>(0.19,0.24,0.29)*f.body_detail.yzw*f.solar.y*(0.55+0.45*clamp(dot(n,radial)*0.5+0.5,0.0,1.0));
  var color=vec3<f32>(specular)+body*wet*(ambient*daylight(radial)+vec3<f32>(1.8,1.55,1.3)*f.starlight.xyz*(direct+through*vec3<f32>(1.15,1.3,0.55))*horizon);
+ if normal.w== -104.0&&material.a<0.0{
+  let graze=1.0-clamp(abs(dot(n,view)),0.0,1.0);
+  let fresnel=.16+.84*graze*graze*graze*graze*graze;
+  color=mix(color,glass_radiance(p,n,radial),-material.a*fresnel);
+ }
  color=sun_diagnostic(color,visibility);
  if f.options.w==1.0{color=n*0.5+0.5;}if f.options.w==2.0{color=select(vec3<f32>(0.6,0.4,0.2),vec3<f32>(0.1,0.8,0.2),leaf);}if f.options.w==3.0{color=vec3<f32>(log2(1.0+length(p))/24.0);}
  textureStore(shade_out,xy,vec4<f32>(color,1));
@@ -341,8 +349,9 @@ fn sc_projected_cover(p:vec3<f32>,height:f32,slope:f32,footprint:f32,rd:vec3<f32
 }
 fn sc_ground_cover(p:vec3<f32>,height:f32,slope:f32,footprint:f32)->vec2<f32>{return sc_projected_cover(p,height,slope,footprint,normalize(p),false);}
 fn sc_sun_cover(p:vec3<f32>,normal:vec3<f32>,footprint:f32)->f32{
- let radial=normalize(f.eye_hi.xyz+f.eye_lo.xyz+p);let height=sc_radial_height(p);
  if f.solar.w>0.5{return sc_rock_sun_cover(p,normal,footprint);}
+ if footprint<=8.0{return 1.0;}
+ let radial=normalize(f.eye_hi.xyz+f.eye_lo.xyz+p);let height=sc_radial_height(p);
  if height>6500.0||dot(radial,f.sun.xyz)<=0.0{return 1.0;}
  // Resolved shadows belong to the light-space geometry. A global overflow
  // must never replace them with displaced crown disks (a tree-height
@@ -350,7 +359,6 @@ fn sc_sun_cover(p:vec3<f32>,normal:vec3<f32>,footprint:f32)->f32{
  // Only an unresolved Earth canopy has a statistical far-field estimate.
  // Airless rock ecology has no calibrated area estimate here: retain its
  // actual casters and report missing work instead of inventing circular rocks.
- if f.solar.w>0.5||footprint<=8.0{return 1.0;}
  let coverage=sc_projected_cover(p,height,clamp(dot(normal,radial),0.0,1.0),max(24.0,footprint),-f.sun.xyz,false)*smoothstep(8.0,24.0,footprint);
  return (1.0-coverage.x)*(1.0-coverage.y);
 }
@@ -369,6 +377,7 @@ fn sc_rock_sun_cover(p:vec3<f32>,normal:vec3<f32>,footprint:f32)->f32{
  let b=mix(2.5,3.5,e.ejecta);let c1=select(0.0015,0.0006,ice)+0.06*e.ejecta*e.ejecta+0.012*steep;
  let dmin=max(0.3,pow(c1*cell_area/0.85,1.0/b));
  let dmax=max(dmin*1.5,mix(4.0,0.25*pow(max(e.crater,10.0),0.6667),e.ejecta));
+ let maps=sun_rock_cascades(p);
  for(var i=0u;i<8u;i++){
   let u=(f32(i)+0.5)/8.0;var diameter=dmin*pow(1.0-u*(1.0-pow(dmax/dmin,-b)),-1.0/b);
   var number=c1*pow(dmin,-b)/8.0;
@@ -378,7 +387,8 @@ fn sc_rock_sun_cover(p:vec3<f32>,normal:vec3<f32>,footprint:f32)->f32{
    number=4.0*k*exp(-q*diameter)/(3.14159265*diameter*diameter);
   }
   let radius=diameter*0.5;
-  let resolved=window*sc_rock_pixel_weight(radius,distance)*sun_rock_resolution(p,radius);
+  let levels=smoothstep(vec2<f32>(0.2),vec2<f32>(0.6),vec2<f32>(radius*f32(f.tier_b.x)*0.5)/maps.xy);
+  let resolved=window*sc_rock_pixel_weight(radius,distance)*(mix(levels.x,levels.y,maps.z)*maps.w);
   // Buried irregular stones: footprint plus exposed side projected onto ground.
   let projection=0.35+0.65*sqrt(max(0.0,1.0-sun*sun))/max(0.12,sun);
   optical+=number*3.14159265*radius*radius*projection*(1.0-resolved);

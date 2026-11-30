@@ -35,7 +35,7 @@ pub struct GpuTerrain {
     pub indirect: wgpu::Buffer,
     pub probes: wgpu::Buffer,
     pub owners: wgpu::Buffer,
-    map: wgpu::Buffer,
+    pub map: wgpu::Buffer,
     read: wgpu::Buffer,
     pipelines: Vec<wgpu::ComputePipeline>,
     groups: Vec<wgpu::BindGroup>,

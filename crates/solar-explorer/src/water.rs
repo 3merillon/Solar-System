@@ -3,7 +3,7 @@
 use crate::gpu::Gpu;
 
 pub struct Water {
-    wave_base: u32,
+    jobs: wgpu::Buffer,
     pub state: wgpu::Buffer,
     pub wave_cache: wgpu::Buffer,
     wave_pipeline: wgpu::ComputePipeline,
@@ -66,7 +66,8 @@ impl Water {
                 resource: buffer.as_entire_binding(),
             }
         }
-        let mut prepare_entries = vec![b(0, frame), b(30, &state)];
+        let jobs = g.buffer("water dispatch arguments", 36, U::STORAGE | U::INDIRECT);
+        let mut prepare_entries = vec![b(0, frame), b(30, &state), b(195, &jobs)];
         prepare_entries.extend(pages.entries("water_chart_prepare"));
         let prepare_group = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("water chart relocation"),
@@ -100,7 +101,7 @@ impl Water {
             entries: &bed_entries,
         });
         Self {
-            wave_base: tier.wave_base,
+            jobs,
             wave_cache,
             wave_pipeline,
             wave_group,
@@ -132,25 +133,26 @@ impl Water {
             let mut p = e.begin_compute_pass(&Default::default());
             p.set_pipeline(&self.bed_pipeline);
             p.set_bind_group(0, &self.bed_group, &[]);
-            p.dispatch_workgroups(16, 16, 1);
+            p.dispatch_workgroups_indirect(&self.jobs, 0);
         }
         marker.mark(e, "water_bed");
         {
             let mut p = e.begin_compute_pass(&Default::default());
             p.set_pipeline(&self.wave_pipeline);
             p.set_bind_group(0, &self.wave_group, &[]);
-            p.dispatch_workgroups(self.wave_base / 8, self.wave_base / 8, 5);
+            p.dispatch_workgroups_indirect(&self.jobs, 12);
         }
         marker.mark(e, "water_waves");
         {
             let mut p = e.begin_compute_pass(&Default::default());
             p.set_pipeline(&self.step);
             p.set_bind_group(0, &self.step_groups[parity], &[]);
-            p.dispatch_workgroups(64, 64, 1);
+            p.dispatch_workgroups_indirect(&self.jobs, 24);
         }
     }
     pub fn bytes(&self) -> u64 {
-        self.wave_cache.size()
+        self.jobs.size()
+            + self.wave_cache.size()
             + self.state.size()
             + self.foam.iter().map(wgpu::Buffer::size).sum::<u64>()
             + self.bed.size()

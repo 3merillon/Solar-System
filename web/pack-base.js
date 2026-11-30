@@ -21,3 +21,6 @@ export const PACK_VERSION = {callisto: 2, dione: 2, enceladus: 2, europa: 2, gan
   phobos: 2, rhea: 2, tethys: 2, titan: 2, triton: 2};
 export const packFolder = name => `${name}-v${PACK_VERSION[name] || 1}/`;
 export const mapFile = name => PACK_VERSION[name] > 1 ? `solar/maps/${name}-v${PACK_VERSION[name]}.jpg` : `solar/maps/${name}.jpg`;
+
+// Bodies without an observed global map in the current bake.
+export const NO_BAKED_MAP=new Set(['sun','deimos','mimas','ariel','umbriel','titania','oberon','miranda']);

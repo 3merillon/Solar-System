@@ -242,8 +242,8 @@ impl Scenery {
             U::STORAGE | U::COPY_DST,
         );
         let jobs = g.buffer(
-            "scenery generation dispatches",
-            64,
+            "cover window and scenery generation dispatches",
+            6 * 12,
             U::INDIRECT | U::COPY_DST,
         );
         let contact_probe = g.buffer(
@@ -410,7 +410,7 @@ impl Scenery {
                 (4, &vertices[0]),
                 (28, &vertices[1]),
                 (20, &terrain.state),
-                (21, &terrain.owners),
+                (24, &terrain.map),
                 (22, &vertices[0]),
                 (29, &vertices[1]),
                 (23, indices),
@@ -745,16 +745,17 @@ impl Scenery {
             }
         }
         marker.mark(e, "scenery_placement");
-        e.copy_buffer_to_buffer(&self.state, DISPATCH, &self.jobs, 0, 60);
+        // The cover dispatch occupies the last three reserved draw words.
+        e.copy_buffer_to_buffer(&self.state, DISPATCH - 12, &self.jobs, 0, 6 * 12);
         {
             // One job at most: template indices and cover meshes once, a variant's skeleton and vertices, or a leaf layer.
             let mut p = Self::timed(e, queries, 10);
-            self.dispatch_indirect(&mut p, &self.passes[5], 0);
-            self.dispatch_indirect(&mut p, &self.passes[9], 0);
-            self.dispatch_indirect(&mut p, &self.passes[6], 1);
-            self.dispatch_indirect(&mut p, &self.passes[7], 2);
-            self.dispatch_indirect(&mut p, &self.passes[8], 3);
-            self.dispatch_indirect(&mut p, &self.passes[10], 4);
+            self.dispatch_indirect(&mut p, &self.passes[5], 1);
+            self.dispatch_indirect(&mut p, &self.passes[9], 1);
+            self.dispatch_indirect(&mut p, &self.passes[6], 2);
+            self.dispatch_indirect(&mut p, &self.passes[7], 3);
+            self.dispatch_indirect(&mut p, &self.passes[8], 4);
+            self.dispatch_indirect(&mut p, &self.passes[10], 5);
             for (i, a) in self.leaf_mips.iter().enumerate() {
                 let size = (self.leaf_size >> (i + 1)).div_ceil(8);
                 Self::dispatch(&mut p, a, [size, size, 1]);
@@ -824,9 +825,9 @@ impl Scenery {
         {
             let mut p = Self::timed(e, queries, 16);
             if let Some(place) = &self.cover_place {
-                Self::dispatch(&mut p, place, [64, 64, 6]);
+                self.dispatch_indirect(&mut p, place, 0);
                 Self::dispatch(&mut p, &self.passes[16], [1, 1, 1]);
-                Self::dispatch(&mut p, &self.passes[17], [6 * 512 * 512 / 64, 1, 1]);
+                self.dispatch_indirect(&mut p, &self.passes[17], 0);
             }
             Self::dispatch(&mut p, &self.passes[14], [1, 1, 1]);
         }
@@ -936,7 +937,7 @@ impl Scenery {
                 (177, &self.urban.index),
                 (0, frame),
                 (20, &terrain.state),
-                (21, &terrain.owners),
+                (24, &terrain.map),
                 (22, &vertices[0]),
                 (29, &vertices[1]),
                 (50, &self.state),

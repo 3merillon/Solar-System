@@ -787,6 +787,22 @@ impl SolarWorld {
                 (figure + shell).max(ring[1])
             };
             let along = dot(offset, forward);
+            // Clip rectangle around the bound, with the Sun's glow and the point floor.
+            let flag = match d.kind {
+                BodyKind::Star => 1.0,
+                BodyKind::Giant => 4.0,
+                BodyKind::Solid => 0.0,
+            };
+            let pixel_floor = if is_star { 64.0 } else { 3.0 };
+            let radius = bound.max(distance * (pixel_floor * pixel).min(1.57).sin());
+            let Some(rect) = body_rect(
+                [dot(offset, right), dot(offset, up_true), along],
+                radius,
+                aspect,
+                tan,
+            ) else {
+                continue;
+            };
             let mut body_sun = [0.0; 3];
             let m = orientation(&b.rotation, self.time);
             let (sun_pos, _) = e.relative_state(sun_id, b.id, self.time);
@@ -818,22 +834,6 @@ impl SolarWorld {
                 1.0
             } else {
                 (eye_sun / length(sun_pos).max(1e6)).powi(2).min(32_768.0)
-            };
-            // Clip rectangle around the bound, with the Sun's glow and the point floor.
-            let flag = match d.kind {
-                BodyKind::Star => 1.0,
-                BodyKind::Giant => 4.0,
-                BodyKind::Solid => 0.0,
-            };
-            let pixel_floor = if is_star { 64.0 } else { 3.0 };
-            let radius = bound.max(distance * (pixel_floor * pixel).min(1.57).sin());
-            let Some(rect) = body_rect(
-                [dot(offset, right), dot(offset, up_true), along],
-                radius,
-                aspect,
-                tan,
-            ) else {
-                continue;
             };
             let mut row = Vec::with_capacity(PER_BODY);
             row.extend_from_slice(&rect);

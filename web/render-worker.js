@@ -1,6 +1,6 @@
 import init,{Explorer,SolarFlight} from './pkg/solar_explorer.js';
 import {installCompiler} from './gpu-startup.js';
-import {packSite,packFolder,mapFile} from './pack-base.js';
+import {packSite,packFolder,NO_BAKED_MAP} from './pack-base.js';
 let engine,dead=false,tail=Promise.resolve();
 const progress=value=>postMessage({type:'progress',...value});
 const fatal=message=>{if(dead)return;dead=true;postMessage({type:'fatal',message:String(message)});};
@@ -14,7 +14,15 @@ const report=()=>({...Object.fromEntries(Object.entries(compilation).filter(([,v
 // While profiling (timing harness, diagnostics) the stats refresh every frame
 // so GPU counter readbacks requested on a frame are visible on the next one.
 let lastStats=0,stats=null,profilingOn=false,lastFrameCpu=0;
-const metadata=force=>{const now=performance.now();if(force||profilingOn||!stats||now-lastStats>100){lastStats=now;stats=JSON.parse(engine.stats());if(fieldPort)stats.field={...fieldStats,vectors:vectorStats,attribution:[...attribution(stats.sources_in_view),...(vectorStats?.tiles?[vectorStats.attribution]:[])]};}stats={...stats,worker_frame_cpu_ms:lastFrameCpu};return {stats,telemetry:JSON.parse(engine.telemetry()),animation:engine.animation(),ground:engine.ground_height()};};
+const metadata=force=>{
+ const now=performance.now();
+ const refresh=force||profilingOn||!stats||now-lastStats>100;
+ if(refresh){
+  lastStats=now;stats=JSON.parse(engine.stats());
+  if(fieldPort)stats.field={...fieldStats,vectors:vectorStats,attribution:[...attribution(stats.sources_in_view),...(vectorStats?.tiles?[vectorStats.attribution]:[])]};
+ }
+ return {stats:refresh?stats:undefined,worker_frame_cpu_ms:lastFrameCpu,telemetry:JSON.parse(engine.telemetry()),animation:engine.animation(),ground:engine.ground_height()};
+};
 // Frames in flight on the GPU. With the default queue depth of two, a render
 // request answers when the frame BEFORE it has completed, so the page encodes
 // the next frame while this one runs; the WASM renderer still refuses a third
@@ -31,55 +39,34 @@ let fieldPort=null,fieldStats=null;const fieldPages=[],fieldEvents=[];let fieldC
 // Each page carries its sources as bits; the attribution shown follows the pages in view.
 const SOURCE_BIT={pack:1,terrarium:2,eox:4,swissimage:8,osm:16};
 // The solar system. The body in full detail changes with no reload: the field moves to its pack, and maps and stars stay.
-let fieldWorker=null,earthField=null,mapQueue=[],packBase='pack/';
-// Maps and stars: fetched once, decoded here, entering the engine one per frame. A body without its map stays grey and says so in stats.
-// Bodies with no baked map (docs/SOLAR-SYSTEM.md: the Sun is drawn by the star model; Deimos, Mimas and Uranus's moons have none):
-// not asked for, so a session sends the pack host no request that can only fail. A map baked later must be taken off this list.
-const NO_BAKED_MAP=new Set(['sun','deimos','mimas','ariel','umbriel','titania','oberon','miranda']);
+let fieldWorker=null,earthField=null,packBase='pack/';
 const fieldFor=name=>{
  if(name==='earth')return earthField;
  if(NO_BAKED_MAP.has(name)||name.startsWith('exo-')||name==='procedural')return null;
  return {manifest:{baked:true,body:name},proxy:'',pack:packBase+packFolder(name)};
 };
-async function loadSpaceAssets(names){
- const {solar:solarPack,base}=await packSite();
- async function loadMap(layer,url){
-  const response=await fetch(url);
-  if(!response.ok)throw Error(`Body map ${response.status}: ${url}`);
-  const bitmap=await createImageBitmap(await response.blob(),{colorSpaceConversion:'none'});
-  try{
-   const canvas=new OffscreenCanvas(1024,512),context=canvas.getContext('2d',{willReadFrequently:true});
-   context.drawImage(bitmap,0,0,1024,512);
-   mapQueue.push({layer,rgba:new Uint8Array(context.getImageData(0,0,1024,512).data.buffer)});
-  }finally{bitmap.close();}
- }
- const saturn=names.indexOf('saturn');
- if(saturn>=0)await loadMap(saturn,new URL('./saturn-opal-2023b.png',import.meta.url)).catch(console.warn);
- if(solarPack)try{const r=await fetch(`${base}solar/stars.bin`);if(r.ok)spaceStars=new Float32Array(await r.arrayBuffer());}catch{}
- if(solarPack)try{const r=await fetch(`${base}solar/asteroids.bin`);if(r.ok)spaceAsteroids=new Float32Array(await r.arrayBuffer());}catch{}
- // The sky: six faces at two sizes, one face entering the engine per frame.
- for(let face=0;face<6;face++){
-  if(!solarPack)break;
-  try{
-   const r=await fetch(`${base}solar/sky-${face}.jpg`);if(!r.ok)continue;
-   const bitmap=await createImageBitmap(await r.blob(),{colorSpaceConversion:'none'});
-   const read=side=>{const canvas=new OffscreenCanvas(side,side),c=canvas.getContext('2d',{willReadFrequently:true});c.imageSmoothingQuality='high';c.drawImage(bitmap,0,0,side,side);return new Uint8Array(c.getImageData(0,0,side,side).data.buffer);};
-   skyQueue.push({face,top:read(2048),half:read(1024)});bitmap.close();
-  }catch{}
- }
- for(let layer=0;layer<names.length;layer++){
-  if(!solarPack)break;
-  if(layer===saturn||NO_BAKED_MAP.has(names[layer]))continue;
-  await loadMap(layer,base+mapFile(names[layer])).catch(console.warn);
- }
+// Decoding and reading a 2048px sky face through Canvas2D can stall for a full
+// frame. The asset worker prepares one upload and waits for the renderer to take it.
+let assetWorker=null,spaceAsset=null;
+function loadSpaceAssets(names,site){
+ assetWorker=new Worker(new URL('./space-assets.js',import.meta.url),{type:'module',name:'Solar maps and sky'});
+ assetWorker.onmessage=({data})=>{
+  if(data.kind==='done'){assetWorker.terminate();assetWorker=null;}
+  else spaceAsset=data;
+ };
+ assetWorker.onerror=e=>{console.warn('Space assets:',e.message);assetWorker?.terminate();assetWorker=null;};
+ assetWorker.postMessage({names,site});
 }
-let spaceStars=null,spaceAsteroids=null;const skyQueue=[];
-function exchangeSpace(){
- if(spaceStars){engine.stars(spaceStars);spaceStars=null;}
- if(spaceAsteroids){engine.asteroids(spaceAsteroids);spaceAsteroids=null;}
- // The bake raised the sky by 2 to fit its bytes; this undoes that and sets how bright it stands against the planets.
- const k=skyQueue.shift();if(k)engine.sky_face(k.face,k.top,k.half,0.3);
- const m=mapQueue.shift();if(m)engine.body_map(m.layer,m.rgba);
+function exchangeSpace(activeBody){
+ if(!spaceAsset)return;
+ const asset=spaceAsset;spaceAsset=null;
+ switch(asset.kind){
+  case 'map':engine.body_map(asset.layer,asset.rgba);break;
+  case 'sky':engine.sky_face(asset.face,asset.top,asset.half,0.3);break;
+  case 'stars':engine.stars(asset.values);break;
+  case 'asteroids':engine.asteroids(asset.values);break;
+ }
+ assetWorker?.postMessage({preferred:activeBody?SolarFlight.body_name(activeBody):''});
 }
 const sourceBits=name=>String(name||'').split('+').reduce((bits,id)=>bits|(SOURCE_BIT[id]||0),0);
 const attribution=mask=>Object.entries(SOURCE_BIT).filter(([id,bit])=>(mask&bit)&&fieldCredit[id]).flatMap(([id])=>fieldCredit[id]);
@@ -126,10 +113,10 @@ async function invoke(method,args){
   progress({stage:'Loading engine',detail:'WebAssembly in render worker'});
   globalThis.solarStartupMark('wasm loading');await init();globalThis.solarStartupMark('wasm initialized');progress({stage:'Requesting GPU',detail:'Selecting adapter and creating device'});
   engine=await Explorer.create(args[0],args[1]||'full',args[2]||'procedural');
-  packBase=(await packSite()).base;
+  const site=await packSite();packBase=site.base;
   if(args[3]){earthField=args[3];connectField(args[3]);}
   globalThis.solarStartupMark('field connected');
-  if(args[4]){engine.enable_space();loadSpaceAssets(JSON.parse(SolarFlight.catalogue()));}
+  if(args[4]){engine.enable_space();loadSpaceAssets(JSON.parse(SolarFlight.catalogue()),site);}
   globalThis.solarStartupMark('space enabled');
   compilation.allowDiagnostics();
   compilation.ready_ms=performance.now()-compilation.started;
@@ -139,7 +126,7 @@ async function invoke(method,args){
  if(method==='startup_report')return report();
  if(method==='render'){
   const cpuStarted=performance.now();
-  if(args[3]){exchangeSpace();const changed=engine.space(args[3]);engine.trails(args[4]||new Float32Array(0));if(changed)connectField(fieldFor(SolarFlight.body_name(changed)));}
+  if(args[3]){exchangeSpace(args[3][9]);const changed=engine.space(args[3]);engine.trails(args[4]||new Float32Array(0));if(changed)connectField(fieldFor(SolarFlight.body_name(changed)));}
   if(fieldPort&&performance.now()-lastVectorEye>500){
    lastVectorEye=performance.now();
    const camera=args[0],position=stats?.buildings?.enabled===false?[0,0,0]:camera.slice(0,3);

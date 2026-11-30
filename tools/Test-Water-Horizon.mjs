@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import {mkdir,writeFile} from 'node:fs/promises';
 import {earthBrowser,tileServer,heading,toEye} from './Earth-Test-Lib.mjs';
 import {runFrames,capture} from './Explorer-Test-Lib.mjs';
-const [dir='evidence/local/water-horizon']=process.argv.slice(2),W=640,H=360;
+const [dir='evidence/local/water-horizon',web='web',port='5291']=process.argv.slice(2),W=640,H=360;
 await mkdir(dir,{recursive:true});
-const server=await tileServer({port:5291});let b;
+const server=await tileServer({web,port:Number(port)});let b;
 try{
  b=await earthBrowser(dir,server,{width:W,height:H});
  const eye=toEye(6.89,46.39,1800),forward=heading(6.89,46.39,130,-.04);

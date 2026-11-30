@@ -9,6 +9,7 @@ struct View {
  tone:vec4<f32>, // sky radiance scale, negative for the visual sky; y: Julian centuries from J2000, for stars' and asteroids' motion; z: the sky's scale; w: asteroids' brightness gain
  eye_sun:vec4<f32>, // eye against the Sun, ICRF, metres; w: bodies drawn this frame
  starlight:vec4<f32>, // the colour of the system star's light against the Sun's, 1 for Sol
+ map_layers:vec4<u32>, // x: one bit for each uploaded map in the array
 }
 struct Body {
  rect:vec4<f32>, // centre and half size in clip space; z >= 4 covers the screen
@@ -73,6 +74,8 @@ fn map_sample(b:Body,n:vec3<f32>,footprint:f32)->vec3<f32>{
   if kind==3u{colour=mix(vec3<f32>(.018,.065,.12),vec3<f32>(.13,.22,.075),smoothstep(-.1,.12,bands));colour=mix(colour,vec3<f32>(.77,.83,.88),smoothstep(.78,.96,abs(n.y)));}
   return colour*(1.0+grain);
  }
+ // sRGB 150, the neutral albedo used until the observed map arrives.
+ if (v.map_layers.x & (1u<<u32(b.shape.y)))==0u{return vec3<f32>(0.3049873);}
  let size=f32(textureDimensions(maps).x);let level=clamp(log2(max(footprint/(2.0*PI)*size,1.0)),0.0,6.0);
  return textureSampleLevel(maps,map_sampler,map_uv(n),i32(b.shape.y),level).rgb;
 }
@@ -95,6 +98,12 @@ fn far_cloud(b:Body,p:vec3<f32>,n:vec3<f32>,rd:vec3<f32>,footprint:f32,ground:ve
 @compute @workgroup_size(8,8) fn far_cloud_mip(@builtin(global_invocation_id) id:vec3<u32>){
  if any(id.xy>=textureDimensions(far_mip_out)){return;}let at=vec2<i32>(id.xy)*2;
  textureStore(far_mip_out,vec2<i32>(id.xy),(textureLoad(far_mip_in,at,0)+textureLoad(far_mip_in,at+vec2<i32>(1,0),0)+textureLoad(far_mip_in,at+vec2<i32>(0,1),0)+textureLoad(far_mip_in,at+vec2<i32>(1,1),0))*0.25);
+}
+// A source view has exactly one mip and layer. The next level is half its
+// size, so sampling at its pixel center averages the four source texels.
+@fragment fn body_map_mip(@builtin(position) pixel:vec4<f32>)->@location(0) vec4<f32>{
+ let uv=pixel.xy*2.0/vec2<f32>(textureDimensions(far_mip_in));
+ return vec4<f32>(textureSampleLevel(far_mip_in,map_sampler,uv,0.0).rgb,1.0);
 }
 // A star (crates/solar-core/src/stars.rs computes every number it reads; nothing here is specific to one star). Its row:
 // air.xyz the linear sRGB radiance at the disk centre, already times the photosphere's exposure (docs/SOLAR-SYSTEM.md, "The
@@ -1062,18 +1071,26 @@ fn giant_density(b:Body,p:vec3<f32>,z:f32,weather:f32,detail:f32,footprint:f32)-
   let flow=(jet*b.axes[0].w+0.4*b.axes[1].w)*east;
   let h=b.air.w;
   let broad=textureSampleLevel(volume_shape,volume_repeat,p/(h*37.0)+flow*0.23,0.0);
-  let eddy=p/(h*5.7)+broad.rgb*0.65+flow*0.4;
-  let billow=textureSampleLevel(volume_shape,volume_repeat,eddy,0.0);
-  let edge=textureSampleLevel(volume_shape,volume_repeat,eddy*3.71+billow.gbr*.35,0.0).a;
   // A long integration segment averages over the finer cells along the ray.
   let billow_band=1.0-smoothstep(.32,1.1,footprint);
-  let edge_band=1.0-smoothstep(.08,.32,footprint);
-  let relief=(broad.r-.5)*1.20+(billow.a-.45)*1.05*billow_band+(edge-.45)*.26*edge_band;
+  var billow_relief=0.0;
+  var edge_relief=0.0;
+  if billow_band>0.0{
+   let eddy=p/(h*5.7)+broad.rgb*0.65+flow*0.4;
+   let billow=textureSampleLevel(volume_shape,volume_repeat,eddy,0.0);
+   billow_relief=(billow.a-.45)*billow_band;
+   let edge_band=1.0-smoothstep(.08,.32,footprint);
+   if edge_band>0.0{
+    let edge=textureSampleLevel(volume_shape,volume_repeat,eddy*3.71+billow.gbr*.35,0.0).a;
+    edge_relief=(edge-.45)*edge_band;
+   }
+  }
+  let relief=(broad.r-.5)*1.20+billow_relief*1.05+edge_relief*.26;
   let strength=detail*select(1.0,0.48,ice);
   top+=strength*relief;
   // Detached cloud heads above the continuous lower deck. Their coverage
   // and vertical extent are sampled by the same sunward and viewing rays.
-  let updraft=smoothstep(.38,.78,broad.g*.5+mix(.45,billow.a,billow_band)*.5);
+  let updraft=smoothstep(.38,.78,(broad.g+.45+billow_relief)*.5);
   let layer=(z-top-.45-.55*updraft)/(.23+.29*updraft);
   upper=strength*updraft*1.9*exp(-layer*layer*1.4);
  }
@@ -1216,7 +1233,7 @@ fn rock(b:Body,rd:vec3<f32>,pixel:f32)->BodyPixel{
 @fragment fn giant_march(q:Quad)->BodyPixel{
  let b=bodies[q.body];let size=vec2<f32>(v.icrf[0].w,v.icrf[1].w);
  let rd=ray(q.clip.xy*v.screen.xy/size);
- return giant_atmosphere(b,fixed(b,-b.center.xyz),fixed(b,rd),2.0*v.screen.w/v.screen.y);
+ return giant_atmosphere(b,fixed(b,-b.center.xyz),fixed(b,rd),2.0*v.screen.w/size.y);
 }
 @fragment fn body_fragment(q:Quad)->BodyPixel{
  return draw_body(q,BodyPixel(vec4<f32>(0),0.0),false);

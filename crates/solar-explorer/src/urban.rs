@@ -31,6 +31,7 @@ pub struct Urban {
     pub points: wgpu::Buffer,
     pub control: wgpu::Buffer,
     pub index: wgpu::Buffer,
+    pub support: wgpu::Buffer,
 }
 impl Urban {
     pub fn new(g: &Gpu) -> Self {
@@ -43,6 +44,11 @@ impl Urban {
             ),
             points: g.buffer("urban source points", 131072 * 16, U::STORAGE | U::COPY_DST),
             control: g.buffer("urban source counts", 16, U::UNIFORM | U::COPY_DST),
+            support: g.buffer(
+                "GPU building foundations",
+                SOURCES as u64 * 16,
+                U::STORAGE | U::COPY_SRC,
+            ),
             index: g.buffer(
                 "urban source spatial index",
                 INDEX_BYTES,

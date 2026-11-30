@@ -326,7 +326,7 @@ fn sun_bake_cloud(point:vec3<f32>,footprint:f32,coord:vec2<i32>,layer:u32,local:
   let through_core=b*b>(cloud_shell_top()+sf.metrics.x)*(2.0*f.planet.x+cloud_shell_top()-sf.metrics.x);
   for(var k=0u;k<16u;k++){let count=base_count*select(1u,2u,k<2u||k>=14u);let segment=sun_profile_span(b,k);let ds=(segment.y-segment.x)/f32(count);
    if through_core&&k>=8u{blocked=1.0;}
-   else if ds>0.0{for(var j=0u;j<count;j++){let t=segment.x+(f32(j)+0.5)*ds;let world=point-f.sun.xyz*t;let relative=(point-f.eye_hi.xyz)-f.eye_lo.xyz-f.eye_tail.xyz-f.sun.xyz*t;
+   else if ds>0.0&&((optical_dirty&&tau<32.0)||(solid_dirty&&blocked<1.0)){for(var j=0u;j<count;j++){let t=segment.x+(f32(j)+0.5)*ds;let world=point-f.sun.xyz*t;let relative=(point-f.eye_hi.xyz)-f.eye_lo.xyz-f.eye_tail.xyz-f.sun.xyz*t;
     // Factored radial height avoids half-metre layer quantization.
     let h=cloud_shell_top()+(t*t-2.0*b*t)/(sqrt(max(1.0,pow(f.planet.x+cloud_shell_top(),2.0)+t*t-2.0*b*t))+f.planet.x+cloud_shell_top());
     // Detail finer than the sample spacing cannot be integrated by these
@@ -340,9 +340,9 @@ fn sun_bake_cloud(point:vec3<f32>,footprint:f32,coord:vec2<i32>,layer:u32,local:
     // h+span/2] lies outside [base, base+thickness]: both clamped integrals
     // (or the midpoint profile) are then equal or zero. Skip the noise there;
     // most sun-ray samples of a thin deck lie above or below it.
-    if h+span*0.5>w.base&&h-span*0.5<w.base+max(100.0,w.top-w.base){
+    if w.amount>0.0&&h+span*0.5>w.base&&h-span*0.5<w.base+max(100.0,w.top-w.base){
      let shape=cloud_body(world,h,max(footprint,ds),w);
-     tau+=cloud_extinction(shape.x,w.kind,shape.y,cloud_profile(h,span,shape.zw).x)*ds;
+     if shape.x>0.0{tau+=cloud_extinction(shape.x,w.kind,shape.y,cloud_profile(h,span,shape.zw,w.kind).x)*ds;}
     }
     }
     if solid_dirty&&blocked<1.0&&h<=sf.metrics.x{var terrain=0.0;if local{terrain=sun_terrain_height(relative,max(footprint,32.0)).x;}else{terrain=surface_detail_sample(relative,footprint).height;}blocked=max(blocked,smoothstep(0.0,max(1.0,footprint*0.1),terrain-h));}
@@ -393,7 +393,7 @@ fn sun_reference_cloud(p:vec3<f32>)->f32{
  for(var i=0u;i<256u;i++){let q=p+f.sun.xyz*(start+(f32(i)+0.5)*ds);let point=f.eye_hi.xyz+f.eye_lo.xyz+q;let h=sc_radial_height(q);let w=cached_weather(point);let z=(h-w.base)/max(100.0,w.top-w.base);
   if z>0.0&&z<1.0{
    let body=cloud_body(point,h,128.0,w);let local_h=(h-body.z)/max(1.0,body.w-body.z);
-   tau+=body.x*mix(0.00125,0.0011,w.kind)*smoothstep(0.0,0.08,local_h)*(1.0-smoothstep(0.9,1.0,local_h))*ds;
+   tau+=body.x*mix(0.00125,0.0011,w.kind)*smoothstep(0.0,0.08,local_h)*(1.0-smoothstep(cloud_cap_start(w.kind),1.0,local_h))*ds;
   }
  }
  return exp(-tau);

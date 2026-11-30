@@ -4,6 +4,7 @@ struct Weather { amount:f32,kind:f32,base:f32,top:f32,warp:f32 }
 // Weather base <= 1780m and cumulus thickness <= 10000m. Keep the ray/shadow
 // shell outside that envelope.
 fn cloud_shell_top()->f32{return f.cloud_shell.x;}
+const CLOUD_SHELL_BASE:f32=1300.0;
 @group(0) @binding(45) var weather_out:texture_storage_2d<rgba16float,write>;
 @group(0) @binding(46) var weather_map:texture_2d<f32>;
 @group(0) @binding(48) var cloud_shape_out:texture_storage_3d<rgba16float,write>;
@@ -118,7 +119,8 @@ fn cached_weather(p:vec3<f32>)->Weather{
  return Weather(amount,v.y,base,base+mix(650.0,10000.0,v.y)*(0.55+0.45*amount),v.w);
 }
 fn cloud_ramp_integral(x:f32,a:f32,b:f32)->f32{let t=clamp((x-a)/(b-a),0.0,1.0);return (b-a)*(t*t*t-0.5*t*t*t*t)+max(0.0,x-b);}
-fn cloud_profile_integral(value:f32)->f32{let x=clamp(value,0.0,1.0);return cloud_ramp_integral(x,0.0,0.08)-cloud_ramp_integral(x,0.90,1.0);}
+fn cloud_cap_start(kind:f32)->f32{return mix(0.90,0.96,kind);}
+fn cloud_profile_integral(value:f32,cap:f32)->f32{let x=clamp(value,0.0,1.0);return cloud_ramp_integral(x,0.0,0.08)-cloud_ramp_integral(x,cap,1.0);}
 // Returns the body (density, or the coverage probability where the filter
 // dropped octaves into the statistical term) and the correlation length of
 // that unresolved structure (an estimated chord of each dropped octave,
@@ -148,15 +150,19 @@ fn cloud_body(p:vec3<f32>,h:f32,footprint:f32,w:Weather)->vec4<f32>{
  // the weather ceiling. Erode the upper mass to isolated rounded summits
  // before the envelope closes. The expanded layer leaves room for tall caps;
  // increasing the ray shell alone would still leave a flat weather ceiling.
- let vertical=mix(pow(height,4.0)*0.18,pow(height,1.5)*0.45+1.2*smoothstep(0.42,0.96,height),w.kind);
+ let h2=height*height;
+ let vertical=mix(h2*h2*0.18,height*sqrt(height)*0.45+1.2*smoothstep(0.42,0.96,height),w.kind);
  let mass=w.amount*0.62+system*0.80+cluster*0.52-0.40-vertical;
  let large_amplitude=mix(0.12,0.25,w.kind);let small_amplitude=mix(0.16,0.48,w.kind);
  let large_weight=filter_weight(32768.0,footprint);let small_weight=filter_weight(8192.0,footprint);
  // Unresolved variation widens the coverage distribution instead of turning
  // the mean of a broken cloud group into a solid blurred slab.
- let puff_amplitude=mix(0.085,0.22,w.kind);let puff_weight=filter_weight(2048.0,footprint);
+ // Convective towers develop smaller lobes toward their exposed crests.
+ // The wider unresolved distribution below retains their fractional cover
+ // when these lobes no longer fit in a ray or sun-map sample.
+ let puff_amplitude=mix(0.085,0.22+0.12*smoothstep(0.18,0.70,height),w.kind);let puff_weight=filter_weight(2048.0,footprint);
  let unresolved=large_amplitude*(1.0-large_weight)+small_amplitude*(1.0-small_weight)+puff_amplitude*(1.0-puff_weight);
- let width=0.125+unresolved*0.6;let residual=large_amplitude*large_weight+small_amplitude*small_weight+puff_amplitude*puff_weight;
+ let width=mix(0.125,0.095,w.kind)+unresolved*0.6;let residual=large_amplitude*large_weight+small_amplitude*small_weight+puff_amplitude*puff_weight;
  // The cellular cumulus lobes have shorter contiguous chords than smooth
  // stratus. Estimate one baked voxel (one sixth of a cell) for those lobes.
  let chord=mix(0.25,1.0/6.0,w.kind);
@@ -164,21 +170,29 @@ fn cloud_body(p:vec3<f32>,h:f32,footprint:f32,w:Weather)->vec4<f32>{
  // Shape samples stay in [-1,1]; these early exits enclose all omitted
  // detail, including every evolution epoch. No occupied density is skipped.
  if mass+residual<=-width{return vec4<f32>(0.0,ell,w.base,w.top);}
- let small=cloud_evolving_octave(warped.zxy,4096.0,vec3<f32>(-3,7,8));
- // Even the interior of a filled bank has rolling tops and a ragged base.
- // Fade unresolved relief to its mean so distant decks keep a stable depth.
- let top=w.top-thickness*(0.24-0.22*small.w*small_weight);
- let base=w.base+thickness*0.04*(1.0+small.x*small_weight);
+ var small=vec4<f32>(0);
+ if small_weight>0.0{small=cloud_evolving_octave(warped.zxy,4096.0,vec3<f32>(-3,7,8))*small_weight;}
+ var puff=0.0;
+ if puff_weight>0.0{
+  puff=cloud_evolving_octave(warped,1024.0,vec3<f32>(8,-5,9)).w;
+  let erosion=filter_weight(512.0,footprint);
+  if erosion>0.0{puff=mix(puff,cloud_evolving_octave(warped.zxy,256.0,vec3<f32>(-8,10,4)).w,0.28*erosion);}
+  puff*=puff_weight;
+ }
+ // Individual turrets break the kilometre-scale top of a convective bank.
+ // Use the same lobes in its outline and optical density. Their filtered
+ // amplitudes also keep both bounds inside the regional weather envelope.
+ let cap_detail=0.30*w.kind;
+ let top=w.top-thickness*(0.24-0.22*mix(small.w,puff,cap_detail));
+ let base=w.base+thickness*0.04*(1.0+mix(small.x,puff,0.18*w.kind));
  var body=1.0;
  if mass-residual<width{
-  let large=cloud_evolving_octave(warped,16384.0,vec3<f32>(5,4,-3));
-  var puff=0.0;
-  if puff_weight>0.0{
-   puff=cloud_evolving_octave(warped,1024.0,vec3<f32>(8,-5,9)).w;
-   let erosion=filter_weight(512.0,footprint);
-   if erosion>0.0{puff=mix(puff,cloud_evolving_octave(warped.zxy,256.0,vec3<f32>(-8,10,4)).w,0.28*erosion);}
+  var large=0.0;
+  if large_weight>0.0{
+   let shape=cloud_evolving_octave(warped,16384.0,vec3<f32>(5,4,-3));
+   large=mix(shape.z,shape.w,w.kind)*large_weight;
   }
-  body=smoothstep(-width,width,mass+mix(large.z,large.w,w.kind)*large_amplitude*large_weight+mix(small.y,small.w,w.kind)*small_amplitude*small_weight+puff*puff_amplitude*puff_weight);
+  body=smoothstep(-width,width,mass+large*large_amplitude+mix(small.y,small.w,w.kind)*small_amplitude+puff*puff_amplitude);
  }
  // Regional weather is a continuous envelope, not a binary mask. Small
  // amounts can still contain dense mesoscale groups; skipping them at 0.005
@@ -186,11 +200,12 @@ fn cloud_body(p:vec3<f32>,h:f32,footprint:f32,w:Weather)->vec4<f32>{
  return vec4<f32>(body*smoothstep(0.0,0.12,w.amount),ell,base,top);
 }
 // Average the vertical envelope over the length covered by this sample.
-fn cloud_profile(height:f32,span:f32,bounds:vec2<f32>)->vec2<f32>{
+fn cloud_profile(height:f32,span:f32,bounds:vec2<f32>,kind:f32)->vec2<f32>{
  let thickness=max(1.0,bounds.y-bounds.x);
  let h=(height-bounds.x)/thickness;let half_width=0.5*span/thickness;
- var profile=smoothstep(0.0,0.08,h)*(1.0-smoothstep(0.90,1.0,h));
- if half_width>0.001{profile=clamp((cloud_profile_integral(h+half_width)-cloud_profile_integral(h-half_width))/(2.0*half_width),0.0,1.0);}
+ let cap=cloud_cap_start(kind);
+ var profile=smoothstep(0.0,0.08,h)*(1.0-smoothstep(cap,1.0,h));
+ if half_width>0.001{profile=clamp((cloud_profile_integral(h+half_width,cap)-cloud_profile_integral(h-half_width,cap))/(2.0*half_width),0.0,1.0);}
  return vec2<f32>(profile,clamp(h,0.0,1.0));
 }
 fn cloud_extinction(density:f32,kind:f32,ell:f32,profile:f32)->f32{
@@ -219,20 +234,30 @@ fn cloud_far_map(@builtin(global_invocation_id) id:vec3<u32>){
  // One weather evaluation per orbital column, shared by all its layers.
  // The active surface can belong to a different body and owns its atlas.
  var w=cloud_weather(n*f.planet.x);w.amount=smoothstep(-0.08,0.45,w.amount);
+ if w.amount<=0.0{
+  textureStore(cloud_far_map_out,vec2<i32>(i32(id.x),i32(row)),vec4<f32>(0.0,w.kind,0.0,1.0));return;
+ }
  let footprint=6.28318531*f.planet.x/f32(size.x);
  const STEPS=8;let thickness=max(100.0,w.top-w.base);let ds=thickness/f32(STEPS);var depth=0.0;
  for(var i=0;i<STEPS;i++){
   let t=(f32(i)+0.5)/f32(STEPS);let h=w.base+t*thickness;let body=cloud_body(n*(f.planet.x+h),h,footprint,w);
-  depth+=cloud_extinction(body.x,w.kind,body.y,cloud_profile(h,ds,body.zw).x)*ds;
+  depth+=cloud_extinction(body.x,w.kind,body.y,cloud_profile(h,ds,body.zw,w.kind).x)*ds;
  }
  textureStore(cloud_far_map_out,vec2<i32>(i32(id.x),i32(row)),vec4<f32>(1.0-exp(-depth),w.kind,0.0,1.0));
 }
 fn cloud_field(relative:vec3<f32>,footprint:f32,vertical_span:f32)->vec4<f32>{
  let p=f.eye_hi.xyz+(f.eye_lo.xyz+relative);let w=cached_weather(p);let height=sc_radial_height(relative);
- if height+vertical_span*0.5<w.base||height-vertical_span*0.5>w.top{return vec4<f32>(0);}
+ if w.amount<=0.0||height+vertical_span*0.5<w.base||height-vertical_span*0.5>w.top{return vec4<f32>(0);}
  let body=cloud_body(p,height,footprint,w);
- let profile=cloud_profile(height,vertical_span,body.zw);
- return vec4<f32>(cloud_extinction(body.x,w.kind,body.y,profile.x),1.0,profile.y,daylight(normalize(p)));
+ if body.x<=0.0{return vec4<f32>(0);}
+ let profile=cloud_profile(height,vertical_span,body.zw,w.kind);
+ // Approximate the diffuse sky visible above this sample. Height alone
+ // gives a thin wisp and the centre of a thick tower the same ambient fill.
+ // The reduced transport depth represents scattering back into the column.
+ let above=max(0.0,body.w-max(height,body.z));
+ let overhead=body.x*above*mix(0.00125,0.0011,w.kind);
+ let sky=mix(profile.y,1.0/(1.0+0.7*overhead),0.8*w.kind);
+ return vec4<f32>(cloud_extinction(body.x,w.kind,body.y,profile.x),1.0,sky,daylight(normalize(p)));
 }
 fn cloud_axis(n:vec3<f32>)->vec3<f32>{return normalize(cross(select(vec3<f32>(0,0,1),vec3<f32>(0,1,0),abs(n.z)>0.95),n));}
 fn sampled_cloud(relative:vec3<f32>,footprint:f32,vertical_span:f32)->vec4<f32>{
@@ -258,8 +283,21 @@ var<private> cloud_dbg:vec4<f32>;
 var<private> cloud_dbg_cache:vec4<f32>;
 // A clipped or empty background ray cannot certify cloud behind a closer
 // foreground edge. Reuse differing depths only when both clear the shell.
+fn cloud_guide_tolerance(limit:f32)->f32{return max(100.0,limit*0.05);}
 fn cloud_guide_matches(guide:vec4<f32>,limit:f32)->bool{
- return abs(guide.y-limit)<max(100.0,limit*0.05)||(guide.z>0.0&&guide.z<=min(limit,guide.y));
+ return abs(guide.y-limit)<cloud_guide_tolerance(limit)||(guide.z>0.0&&guide.z<=min(limit,guide.y));
+}
+fn cloud_reconstruction_needed(limit:f32)->bool{
+ if f.cloud_drift.z!=0.0||limit>=1e10{return true;}
+ // The radial gap is a lower bound on the distance to the shell in EVERY
+ // direction. Allow for two guide matches: full pixel -> cloud texel ->
+ // far cloud texel. The other guide acceptance test requires the already
+ // traversed shell exit, which is also at least this far from the eye.
+ let near=limit+cloud_guide_tolerance(limit);
+ let far=near+cloud_guide_tolerance(near);
+ let gap=max(CLOUD_SHELL_BASE-f.eye_hi.w,f.eye_hi.w-cloud_shell_top());
+ let margin=8e-6*(f.planet.x+abs(f.eye_hi.w)+cloud_shell_top());
+ return far+margin>=gap;
 }
 // Opaque limit of a cloud texel's ray. Below full resolution the ray passes
 // through the corner shared by the full-resolution pixels around the texel
@@ -301,7 +339,8 @@ fn cloud_interval_radiance(rd:vec3<f32>,t:f32,ds:f32,angle:f32,phase:f32,spacing
  // At a grazing angle the *width* of the pixel cuts across the cloud top.
  // Averaging only along the ray leaves a subpixel vertical step hundreds of
  // km away. Both resolutions use the same smoothly widening physical filter.
- let angular_width=angle*mix(1.0,f.cloud_far.x,smoothstep(.65*f.cloud_far.y,1.5*f.cloud_far.y,t));
+ let split=cloud_far_start();
+ let angular_width=angle*mix(1.0,f.cloud_far.x,smoothstep(.65*split,1.5*split,t));
  let pixel=t*angular_width;
  let span=length(vec2<f32>(incidence*spacing,pixel*sqrt(max(0.0,1.0-incidence*incidence))))+spacing*spacing/(4.0*f.planet.x);
  let m=sampled_cloud(rd*t,max(max(1.0,pixel),spacing),span);
@@ -322,7 +361,7 @@ fn integrate_cloud_range(rd:vec3<f32>,limit:f32,steps:u32,angle:f32,t_from:f32,t
  let outer=sphere(rd,cloud_shell_top());let start=max(0.0,outer.x);let shell_end=outer.y;let end=min(shell_end,limit);
  cloud_dbg=vec4<f32>(0,0,0,start);cloud_dbg_cache=vec4<f32>(0);
  if end<=start||f.options.y<0.5{return Cloud(vec4<f32>(0,0,0,1),vec4<f32>(0,limit,0,0));}
- let inner=sphere(rd,1300.0);let scale=max(2000.0,start*0.5);
+ let inner=sphere(rd,CLOUD_SHELL_BASE);let scale=max(2000.0,start*0.5);
  let extent=log(1.0+(shell_end-start)/scale);var gap_start=extent;var gap_end=extent;
  if inner.y>start&&inner.x<shell_end{
   gap_start=log(1.0+(max(start,inner.x)-start)/scale);
@@ -330,7 +369,18 @@ fn integrate_cloud_range(rd:vec3<f32>,limit:f32,steps:u32,angle:f32,t_from:f32,t
  }
  let gap=max(0.0,gap_end-gap_start);let occupied=extent-gap;
  if occupied<=0.0{return Cloud(vec4<f32>(0,0,0,1),vec4<f32>(0,limit,0,0));}
+ if min(end,t_to)<=max(start,t_from){return Cloud(vec4<f32>(0,0,0,1),vec4<f32>(0,limit,shell_end,0));}
  let count=steps*select(1u,4u,(u32(f.cloud_drift.z)&4u)!=0u);
+ // Invert the same occupied-length parameterization for the far pass.
+ // Start one bin early for rounding at the split. The clip below still
+ // decides which portions of the original bins actually contribute.
+ var first_bin=0u;
+ if t_from>start{
+  let q=log(1.0+(t_from-start)/scale);
+  let clipped=q-clamp(q-gap_start,0.0,gap);
+  let bin=floor(clamp(clipped/occupied,0.0,1.0)*f32(count));
+  first_bin=u32(max(0.0,bin-1.0));
+ }
  var T=1.0;var color=vec3<f32>(0);var first=0.0;var depthMoment=0.0;let mu=dot(rd,f.sun.xyz);
  let phase=0.24+0.12/pow(max(0.10,1.36-1.2*mu),1.5)+0.08*pow(max(0.0,-mu),2.0);
  // One continuous logarithmic budget over occupied intervals. Only the bin
@@ -338,7 +388,7 @@ fn integrate_cloud_range(rd:vec3<f32>,limit:f32,steps:u32,angle:f32,t_from:f32,t
  // quadrature (up to two field queries). No separately
  // rounded near/far step counts that would jump at the inner-shell crossing.
  var finished=false;
- for(var i=0u;i<count;i++){
+ for(var i=first_bin;i<count;i++){
   if T<0.0005||finished{break;}
   let qa=occupied*f32(i)/f32(count);let qb=occupied*f32(i+1u)/f32(count);
   let split=gap>0.0&&qa<gap_start&&qb>gap_start;
@@ -387,9 +437,12 @@ fn integrate_cloud_range(rd:vec3<f32>,limit:f32,steps:u32,angle:f32,t_from:f32,t
 }
 // Push the lower-resolution segment away continuously on ascent. Diagnostics
 // trace the complete main ray so coverage and distance counters stay comparable.
+fn cloud_far_start()->f32{
+ return f.cloud_far.y+max(0.0,f.eye_hi.w-15000.0)*32.0;
+}
 fn cloud_split_distance()->f32{
  if f.cloud_far.x<2.0||(u32(f.cloud_drift.z)&(2048u|4096u))!=0u{return 1e30;}
- return f.cloud_far.y+max(0.0,f.eye_hi.w-15000.0)*32.0;
+ return cloud_far_start();
 }
 @compute @workgroup_size(8,8)
 fn cloud_pass(@builtin(global_invocation_id) id:vec3<u32>){let size=textureDimensions(cloud_out);if any(id.xy>=size){return;}let pixel=(vec2<f32>(id.xy)+0.5)*f.view.xy/vec2<f32>(size);// March a fixed pixel lattice. Jittering the entire low-rate volume changes

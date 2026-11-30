@@ -97,7 +97,8 @@ been removed (the car's tests went with the car).
 
 | Document | Status | About |
 | --- | --- | --- |
-| [FRAME-COST-PASS-2.md](FRAME-COST-PASS-2.md) | Current measurement (14-15 Nov 2026) | Frame cost now, how it is measured, what was kept and reverted |
+| [FLIGHT-RENDERING-2026-11-30.md](FLIGHT-RENDERING-2026-11-30.md) | Dated (30 Nov 2026) | Flight timings, cloud filtering, scenery, contact shadows and map streaming |
+| [FRAME-COST-PASS-2.md](FRAME-COST-PASS-2.md) | Dated (14-15 Nov 2026) | Frame cost, how it was measured, what was kept and reverted |
 | [STARTUP.md](STARTUP.md) | Current (with dated passes) | Worker startup and asynchronous shader compilation |
 | [VERTEX-TABLE.md](VERTEX-TABLE.md) | Dated (16 Nov 2026) | Apple devices did not start (WebKit cannot compile compare-exchange); the shared vertex table without it, evidence and cost |
 | [OPTIMIZATION-2026-11-13.md](OPTIMIZATION-2026-11-13.md), [details](OPTIMIZATION-2026-11-13-DETAILS.md) | Dated | Optimization pass, 13 Nov 2026 (car-era scenes) |

@@ -2,6 +2,7 @@
 // generation belong to the GPU. Capacity failures are returned, never silently hidden.
 import {tilePointToLonLat} from './vector-tile.js';
 import {appendRoadSources} from './roads.js';
+import {mappedColour} from './building-colours.js';
 export const BUILDING_LIMIT=16384, POINT_LIMIT=131072, RING_LIMIT=256;
 const R=6371000,rad=Math.PI/180;
 const hash=s=>{let h=2166136261;for(const c of String(s))h=Math.imul(h^c.charCodeAt(0),16777619);return h>>>0;};
@@ -16,18 +17,99 @@ export function clipRing(points,extent){
  }
  return p.filter((a,i)=>{const b=p[(i+1)%p.length];return a[0]!==b[0]||a[1]!==b[1];});
 }
-function colour(s,seed){if(typeof s==='string'&&/^#[0-9a-f]{6}$/i.test(s))return [1,3,5].map(i=>(parseInt(s.slice(i,i+2),16)/255)**2.2);const t=(seed%101)/100;return [.27+.2*t,.25+.18*t,.21+.15*t];}
+const wallMaterials={plaster:0,stucco:0,render:0,painted:0,brick:1,bricks:1,brickwork:1,glass:2,
+ concrete:3,concrete_panels:3,cement_block:3,metal:4,steel:4,aluminium:4,corrugated_metal:4,
+ wood:5,timber:5,wooden:5,weatherboard:5,clapboard:5,stone:6,limestone:6,sandstone:6,masonry:6};
+const wallPalettes=[
+ ['efe6d4','d9b99a','decaa8','bfbbb0','e6c7b6','b9c3b4','d2b875'],
+ ['a34736','934735','ac5540','804635','6e483b','8e6349','b0714e','b48c64','c69f73','965d51'],
+ ['8998a0','849397','a2a7a8'],['adaeaa','c2bdb1','989994','aaa79b'],
+ ['88949b','9a9b98','7c8882','9aa4ab'],['967253','a48768','796655','89766b'],
+ ['b6a68e','a6a59c','b4afa1','ac9a87'],
+];
+function wallFinish(prop,height,seed){
+ const material=String(prop['building:material']??prop.building_material??prop.material??'').trim().toLowerCase().split(';')[0];
+ const use=String(prop.building??prop.class??'').toLowerCase(),roll=(seed>>>8)%100;
+ let style=Object.hasOwn(wallMaterials,material)?wallMaterials[material]:undefined;
+ if(style===undefined){
+  if(/^(warehouse|industrial|hangar|shed|barn)$/.test(use))style=roll<65?4:roll<85?1:5;
+  else if(/^(cabin|hut|chalet)$/.test(use))style=roll<84?5:6;
+  else if(height>35)style=roll<62?2:roll<87?3:1;
+  else if(height>18)style=roll<29?1:roll<53?3:roll<75?0:roll<90?2:6;
+  else style=roll<34?0:roll<62?1:roll<77?6:roll<88?5:roll<97?3:4;
+ }
+ const source=mappedColour(prop['building:colour']??prop.building_colour??prop.colour??prop.color);
+ const palette=wallPalettes[style],hex=source??palette[(seed>>>16)%palette.length];
+ return {style,colour:[0,2,4].map(i=>(parseInt(hex.slice(i,i+2),16)/255)**2.2)};
+}
+// Bits 0 and 1 of each point flag describe its edge. The first point can
+// also carry one tagged roof finish without widening the source record.
+function roofFinish(prop){
+ const material=String(prop['roof:material']??prop.roof_material??'').trim().toLowerCase();
+ const kind=({tiles:1,roof_tiles:1,clay:1,terracotta:1,slate:2,shingles:2,wood_shingles:2,
+  metal:3,metal_sheet:3,copper:3,zinc:3,steel:3,tin:3,asphalt:4,concrete:4,tar_paper:4,bitumen:4})[material]??0;
+ const paint=mappedColour(prop['roof:colour']??prop.roof_colour??prop.roof_color);
+ return ((paint?parseInt(paint,16)*256+4:0)+kind*8)>>>0;
+}
 export function buildingMetadata(prop,seed){
  const metres=x=>{const n=parseFloat(x);return Number.isFinite(n)&&n>0?n:null;};
  const explicit=metres(prop.height),render=metres(prop.render_height),levels=metres(prop['building:levels']??prop.levels);
  const height=Math.max(2,Math.min(1000,explicit??render??(levels?levels*3.1:7.5)));
  const minimum=Math.max(0,Math.min(height-1,metres(prop.min_height??prop.render_min_height)??0));
- const material=String(prop['building:material']??prop.material??'');
- const style=({brick:1,glass:2,stone:3,concrete:3,metal:4})[material]??(height>35?2:0);
- const roof=String(prop['roof:shape']??prop.roof_shape??'flat');
- const roofKind=({gabled:2,hipped:3,pyramidal:3,dome:4})[roof]??1;
- const roofHeight=roofKind>1?Math.min(height*.35,metres(prop['roof:height'])??2.4):0;
- return {height,minimum,style,roofKind,roofHeight,colour:colour(prop['building:colour']??prop.colour??prop.color,seed),estimated:!explicit&&!levels};
+ const finish=wallFinish(prop,height,seed);
+ const shape=String(prop['roof:shape']??prop.roof_shape??'').trim().toLowerCase();
+ const roofKind=({gabled:2,hipped:3,dome:4,skillion:5,shed:5,pyramidal:6})[shape]??1;
+ const riseTag=prop['roof:height']??prop.roof_height;
+ const rise=parseFloat(riseTag);
+ const taggedRise=Number.isFinite(rise)&&rise>=0?rise:null;
+ const roofHeight=roofKind>1?Math.min(height-minimum-.1,taggedRise??2.4):0;
+ return {height,minimum,...finish,roofKind,roofHeight,shape,taggedRise,estimated:!explicit&&!levels};
+}
+// A convex four-sided footprint can be covered exactly by planar roof faces.
+// The first edge is an eave. Its index is stable across changes in ring start
+// and winding, including on a square where more than one axis is possible.
+function fitRoof(rings,extent,metresPerUnit,prop,seed,meta){
+ const flat={kind:1,rise:0,ring:rings[0]};
+ if(rings.length!==1||rings[0].length!==4||meta.taggedRise===0||(meta.shape&&meta.roofKind===1))return flat;
+ const ring=ringArea(rings[0])>0?rings[0]:rings[0].slice().reverse();
+ if(ring.some(p=>p[0]<=0||p[1]<=0||p[0]>=extent||p[1]>=extent))return flat;
+ const edges=ring.map((p,i)=>{const q=ring[(i+1)%4];return [q[0]-p[0],q[1]-p[1]];});
+ const lengths=edges.map(e=>Math.hypot(...e));
+ for(let i=0;i<4;i++){
+  const a=edges[i],b=edges[(i+1)%4];
+  if(a[0]*b[1]-a[1]*b[0]<=0||Math.abs(a[0]*b[0]+a[1]*b[1])>.5*lengths[i]*lengths[(i+1)%4])return flat;
+ }
+ let first=0;
+ for(let i=1;i<4;i++){
+  const a=lengths[i%2]+lengths[i%2+2],b=lengths[first%2]+lengths[first%2+2];
+  if(a>b||(a===b&&(ring[i][0]<ring[first][0]||(ring[i][0]===ring[first][0]&&ring[i][1]<ring[first][1]))))first=i;
+ }
+ const length=(lengths[first]+lengths[(first+2)%4])*.5*metresPerUnit;
+ const width=(lengths[(first+1)%4]+lengths[(first+3)%4])*.5*metresPerUnit;
+ let kind=meta.roofKind;
+ if(!meta.shape){
+  // Raised building parts, towers and large halls lack evidence for a
+  // domestic pitched roof. Keep explicit total heights on every building.
+  if(meta.minimum>0||meta.height<4.5||meta.height>18||width<3||width>21||length>47||width*length>540||meta.style===2)return flat;
+  const pick=seed%100;
+  kind=pick<45?2:pick<73?3:pick<85&&length<1.4*width?6:pick<90?5:1;
+  if(kind===1)return flat;
+ }
+ if(prop['roof:orientation']==='across'||prop.roof_orientation==='across')first=(first+1)%4;
+ if(kind===5){
+  const direction=prop['roof:direction']??prop.roof_direction;
+  const compass={N:0,NE:45,E:90,SE:135,S:180,SW:225,W:270,NW:315};
+  const degrees=compass[String(direction).toUpperCase()]??parseFloat(direction);
+  if(Number.isFinite(degrees)){
+   // OSM roof:direction points down the slope; tile y increases south.
+   const dx=Math.sin(degrees*rad),dy=-Math.cos(degrees*rad);
+   const facing=edges.map(([x,y],i)=>(y*dx-x*dy)/lengths[i]);
+   first=facing.indexOf(Math.max(...facing));
+  }
+ }
+ const typical=width*(kind===5?.18:.28);
+ const rise=Math.min(meta.height-meta.minimum-.1,meta.taggedRise??Math.min(meta.height*.36,Math.max(.6,Math.min(6,typical))));
+ return rise>0?{kind,rise,ring:Array.from({length:4},(_,i)=>ring[(first+i)%4])}:flat;
 }
 export function buildingSources(tiles,{maxRecords=BUILDING_LIMIT,maxPoints=POINT_LIMIT}={}){
  const records=[],points=[],stats={buildings:0,points:0,overBudget:0,complex:0,hidden:0,estimatedHeights:0};
@@ -41,6 +123,9 @@ export function buildingSources(tiles,{maxRecords=BUILDING_LIMIT,maxPoints=POINT
     if(count>RING_LIMIT){stats.complex++;continue;}if(records.length>=maxRecords||points.length+count>maxPoints){stats.overBudget++;continue;}
     const all=rings.flat(),cx=all.reduce((s,p)=>s+p[0],0)/count,cy=all.reduce((s,p)=>s+p[1],0)/count;
     const [lon,lat]=tilePointToLonLat(tile.z,tile.x,tile.y,extent,[cx,cy]).map(v=>v*rad),up=[Math.sin(lon)*Math.cos(lat),Math.sin(lat),Math.cos(lon)*Math.cos(lat)];
+    const seed=hash(feature.id??`${tile.z}/${tile.x}/${tile.y}/${gi}/${cx}/${cy}`),meta=buildingMetadata(prop,seed);
+    const roof=fitRoof(rings,extent,2*Math.PI*R*Math.cos(lat)/(2**tile.z*extent),prop,seed,meta);
+    rings[0]=roof.ring;
     const east=[Math.cos(lon),0,-Math.sin(lon)],north=[-Math.sin(lon)*Math.sin(lat),Math.cos(lat),-Math.cos(lon)*Math.sin(lat)],anchor=up.map(v=>v*R),hi=anchor.map(v=>Math.floor(v/4096)*4096),lo=anchor.map((v,k)=>v-hi[k]);
     const start=points.length,bounds=[Infinity,Infinity,-Infinity,-Infinity];
     for(const ring of rings){const first=points.length;for(let i=0;i<ring.length;i++){const p=ring[i],next=ring[(i+1)%ring.length];const [a,b]=tilePointToLonLat(tile.z,tile.x,tile.y,extent,p).map(v=>v*rad),w=[Math.sin(a)*Math.cos(b)*R,Math.sin(b)*R,Math.cos(a)*Math.cos(b)*R].map((v,k)=>v-anchor[k]);
@@ -48,7 +133,6 @@ export function buildingSources(tiles,{maxRecords=BUILDING_LIMIT,maxPoints=POINT
      const boundary=(p[0]===next[0]&&(p[0]===0||p[0]===extent))||(p[1]===next[1]&&(p[1]===0||p[1]===extent));
      points.push([x,y,first+(i+1)%ring.length,boundary?1:0]);
     }}
-    const seed=hash(feature.id??`${tile.z}/${tile.x}/${tile.y}/${gi}/${cx}/${cy}`),meta=buildingMetadata(prop,seed);
     // A tile-cut footprint cannot identify a unique main entrance. For a
     // complete ground-level footprint choose one exterior wall in metres.
     const exteriorEnd=start+rings[0].length;
@@ -59,7 +143,8 @@ export function buildingSources(tiles,{maxRecords=BUILDING_LIMIT,maxPoints=POINT
      if(length>longest){longest=length;entrance=j;}
     }
     if(meta.minimum===0&&meta.height>=2.4&&!clipped&&entrance>=0)points[entrance][3]|=2;
-    records.push([...hi,meta.height,...lo,meta.minimum,...east,meta.style,...north,meta.roofHeight,...bounds,start,count,seed,0,...meta.colour,meta.roofKind]);if(meta.estimated)stats.estimatedHeights++;
+    points[start][3]=(points[start][3]|roofFinish(prop))>>>0;
+    records.push([...hi,meta.height,...lo,meta.minimum,...east,meta.style,...north,roof.rise,...bounds,start,count,seed,0,...meta.colour,roof.kind]);if(meta.estimated)stats.estimatedHeights++;
    }
   }
  }

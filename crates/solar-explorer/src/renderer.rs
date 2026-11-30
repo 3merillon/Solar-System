@@ -66,6 +66,7 @@ pub struct Settings {
     /// The body, fixed when the renderer is created: "procedural" or "earth".
     pub world: String,
     pub shadows: bool,
+    pub contact_shadows: bool,
     pub shadow_diagnostic: u32,
     pub shadow_steps: u32,
     pub trees: bool,
@@ -163,6 +164,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             shadows: true,
+            contact_shadows: true,
             shadow_diagnostic: 0,
             shadow_steps: 64,
             trees: true,
@@ -1492,6 +1494,7 @@ impl Renderer {
                         for (i, buffer) in [
                             (127, &scenery.urban.sources),
                             (128, &scenery.urban.points),
+                            (133, &scenery.urban.support),
                             (134, &scenery.urban.control),
                             (177, &scenery.urban.index),
                         ] {
@@ -2592,7 +2595,7 @@ impl Renderer {
                 self.space.starlight[0],
                 self.space.starlight[1],
                 self.space.starlight[2],
-                0.0,
+                (self.settings.shadows && self.settings.contact_shadows) as u32 as f32,
             ],
             cover: [
                 (self.settings.ground_cover && (self.settings.trees || self.settings.rocks)) as u32
@@ -3394,7 +3397,7 @@ impl Renderer {
         }
         .into();
         if self.solar_on {
-            s["solar"] = serde_json::json!({"surface_shown": self.surface_shown, "blend": self.surface_blend, "far_clouds": self.far_clouds.as_ref().is_some_and(|c| !c.cold), "wanted": self.space_wanted, "stars": self.space.stars_loaded, "belt_field": self.space.belt_on, "body": self.body.name, "applied": {"water": self.settings.water, "clouds": self.settings.clouds, "trees": self.settings.trees, "rocks": self.settings.rocks, "sea": self.settings.sea, "relief": self.settings.relief, "atmosphere": self.settings.atmosphere}, "maps": self.space.maps_loaded, "drawn": self.space.visible.len(), "pinned_ready": self.pages.pinned_ready(), "uploaded_since_switch": self.pages.uploaded_since_switch, "star_regions": self.space.star_region_list()});
+            s["solar"] = serde_json::json!({"surface_shown": self.surface_shown, "blend": self.surface_blend, "far_clouds": self.far_clouds.as_ref().is_some_and(|c| !c.cold), "wanted": self.space_wanted, "stars": self.space.stars_loaded, "belt_field": self.space.belt_on, "body": self.body.name, "applied": {"water": self.settings.water, "clouds": self.settings.clouds, "trees": self.settings.trees, "rocks": self.settings.rocks, "sea": self.settings.sea, "relief": self.settings.relief, "atmosphere": self.settings.atmosphere}, "maps": self.space.maps_loaded(), "drawn": self.space.visible.len(), "pinned_ready": self.pages.pinned_ready(), "uploaded_since_switch": self.pages.uploaded_since_switch, "star_regions": self.space.star_region_list()});
         }
         s["data_lag"] = serde_json::to_value(self.pages.lag).unwrap();
         s["water_layer"] = serde_json::to_value(self.pages.water_layer).unwrap();
@@ -3421,6 +3424,7 @@ impl Renderer {
             "hdr" | "resolved_hdr" if space_frame => (self.space.color(), 8),
             "position" => (&self.targets.position.texture, 16),
             "normal" => (&self.targets.normal.texture, 8),
+            "material" => (&self.targets.material.texture, 8),
             "shaded" => (&self.targets.shade.texture, 8),
             "weather" => (&self.weather.texture, 8),
             "ocean" => (&self.targets.ocean.texture, 8),

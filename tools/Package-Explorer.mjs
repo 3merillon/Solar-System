@@ -9,7 +9,7 @@ import {verifyExplorerBuild} from './Verify-Explorer-Build.mjs';
 const root=fileURLToPath(new URL('../',import.meta.url));
 const generated=resolve(root,process.argv[2]||'web/pkg');
 const output=resolve(root,process.argv[3]||'dist');
-const files=['index.html','explorer.html','explorer.js','explorer.css','flight.js','game-input.js','credits.js','solar.js','planet-indicators.js','landmarks.js','quality.js','touch.js','worker-client.js','render-worker.js','pack-base.js','gpu-startup.js','flight-deck.js','flight-deck.css','celestial-music.js','music-theory.js','music-harmony.js','music-composer.js','music-synth.js','music-engine.js','music-director.js','music-rmt.js','THIRD-PARTY-NOTICES.txt','THIRD-PARTY-RUST.txt','home-zone.js','favicon.ico','favicon.svg','favicon-16x16.png','favicon-32x32.png','apple-touch-icon.png'];
+const files=['index.html','explorer.html','explorer.js','explorer.css','flight.js','game-input.js','credits.js','solar.js','planet-indicators.js','landmarks.js','quality.js','touch.js','worker-client.js','render-worker.js','space-assets.js','pack-base.js','gpu-startup.js','flight-deck.js','flight-deck.css','celestial-music.js','music-theory.js','music-harmony.js','music-composer.js','music-synth.js','music-engine.js','music-director.js','music-rmt.js','THIRD-PARTY-NOTICES.txt','THIRD-PARTY-RUST.txt','home-zone.js','favicon.ico','favicon.svg','favicon-16x16.png','favicon-32x32.png','apple-touch-icon.png'];
 // web/field/*.js is the Earth field worker. The tile pack itself is not packaged yet.
 const fieldDir=resolve(root,'web/field');
 files.push(...(await readdir(fieldDir)).filter(f=>f.endsWith('.js')).sort().map(f=>`field/${f}`));

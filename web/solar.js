@@ -340,7 +340,7 @@ $('solar-look').onclick=look;$('solar-fly').onclick=fly;$('solar-stop').onclick=
  $('local-keys').hidden=true;
  const keyList=document.createElement('dl');keyList.className='keys';keyList.innerHTML=[['<kbd>W</kbd> <kbd>S</kbd>','thrust forward, back'],['<kbd>A</kbd> <kbd>D</kbd> · <kbd>Space</kbd> <kbd>C</kbd>','strafe, up and down'],['<kbd>Q</kbd> <kbd>E</kbd>','roll'],['<kbd>Shift</kbd>','boost'],['<kbd>X</kbd>','brake'],['<kbd>Z</kbd>','assist on or off'],['RMB drag','look'],['Wheel','throttle'],['<kbd>T</kbd> <kbd>Y</kbd> <kbd>G</kbd>','face, autopilot to, go to the target'],['<kbd>,</kbd> <kbd>.</kbd> · <kbd>P</kbd>','clock slower, faster · pause'],['<kbd>[</kbd> <kbd>]</kbd>','step back, forward in time'],['<kbd>L</kbd> <kbd>O</kbd> <kbd>N</kbd>','labels, orbits, landmarks'],['<kbd>H</kbd>','collapse the panel'],['<kbd>Esc</kbd>','stop a trip, cancel a hyperdrive jump'],['<kbd>F11</kbd>','full screen'],['Touch','drag looks, twist rolls, the stick thrusts, the bar sets the throttle; tap a label to target it, Go goes there, HUD shows or hides the time line']].map(([k,v])=>`<dt>${k}</dt><dd>${v}</dd>`).join('');
  $('keys').append(keyList);
- const drawMarkers=()=>{indicators.draw({markers:flight.markers(image.width,image.height),width:image.width,height:image.height,target:target(),frameBody:last[0],enabled:$('solar-labels').checked});landmarks.draw({body:last[1],clear:last[2],width:image.width,height:image.height});};
+ const drawMarkers=()=>{const enabled=$('solar-labels').checked;indicators.draw({markers:enabled?flight.markers(image.width,image.height):[],width:image.width,height:image.height,target:target(),frameBody:last[0],enabled});landmarks.draw({body:last[1],clear:last[2],width:image.width,height:image.height});};
  // Controls in, camera out. The camera always comes in the axes of the body in full detail, or inertial axes with none.
  // analog: the touch stick and buttons (web/touch.js), added to the keys.
  function frame(dt,keys,setting,analog=null){
@@ -367,7 +367,7 @@ $('solar-look').onclick=look;$('solar-fly').onclick=fly;$('solar-stop').onclick=
  // Sent with the frame, once: it moves to the worker.
  function take(){const p=new Float64Array(packet);return p;}
  // Off, nothing is computed or sent.
- const trailPoints=()=>$('solar-trails').checked?new Float32Array(flight.trails(target())):undefined;
+ const trailPoints=()=>$('solar-trails').checked?flight.trails(target()):undefined;
  // Twice a second, from explorer.js: the panel's position text and the flight readout.
  function report(stats){
   const [frameBody,near,clear,relative,inFrame,drag,free,thrust,landed,hand,altitude,ground]=last;
