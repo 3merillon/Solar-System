@@ -191,7 +191,9 @@ struct OceanFragment {@location(0) ocean:vec2<f32>,@builtin(frag_depth) depth:f3
  // sphere at its level instead: the cell decides where water is drawn, the sphere where it lies. Waves on cells this
  // large are filtered to nothing (sea_wave at the cell's spacing). Before the shore's clip: at a grazing angle the chord's point lies
  // kilometres farther along the ray than the water's, past a far coast, and the clip took sea for land there.
- if v.normal.y>0.5{let chord=v.normal.w*v.normal.w/(8.0*f.planet.x);
+ // This correction relies on a constant sea datum. On a sloping river the
+ // near root of a distant cell's level sphere can be beside the camera.
+ if v.normal.y>0.5&&water_near_sea(v.normal.x){let chord=v.normal.w*v.normal.w/(8.0*f.planet.x);
   // Its facing is the sphere's too: a cell just past the horizon is seen from under its own chord, and its back face
   // would be shaded as water seen from below, dark slivers along the sea's horizon (Test-Solar-Water-Match
   // lisbon: back faces at 250 km with 3.5 km of sea under them).
@@ -230,9 +232,17 @@ struct OceanFragment {@location(0) ocean:vec2<f32>,@builtin(frag_depth) depth:f3
      let e=measured_water_entry(q,max(0.4,length(p)*f.view.w/f.view.y*.25));let we=water_layer_entry(e,q.face,q.g);
      if we==0u{discard;}let w=water_layer_at(we,q);
      if w.level<=WATER_NONE||w.sdf>max(0.5*WATER_SWASH,length(p)*2.0*f.view.w/f.view.y){discard;}
+     if j==2u{
+      // A grazing ray can alternate between different river levels. The
+      // last sphere intersection must still agree with the water at its own
+      // address and stand above its measured bed before it may write depth.
+      let margin=max(0.125,length(p)*f.view.w/f.view.y);
+      if abs(w.level-level)>margin{discard;}
+      clearance=sc_radial_height(p)-page_height_read(we,q.g,q.frac).x;
+      if clearance < -margin{discard;}
+     }
      level=w.level;
     }
-    clearance=sc_radial_height(p)-surface_height_only(p,1.0);
     up=dot(rd,normalize(f.eye_hi.xyz+f.eye_lo.xyz+p))<0.0;
    }
   }

@@ -42,12 +42,13 @@ try{
     arrivals.push({frame,count,cpu:stats.worker_frame_cpu_ms,elapsed:performance.now()-started});
    }
    solarExplorer.telemetry();
-   if(count===expected)break;
+   if(count===expected&&(!site.solar||stats.solar.sky_loaded))break;
   }
-  return {expected,maps:count,stars:stats.solar.stars,packed:site.solar,deviceLost:stats.device_lost,arrivals,cpu};
+  return {expected,maps:count,stars:stats.solar.stars,skyLoaded:stats.solar.sky_loaded,packed:site.solar,deviceLost:stats.device_lost,arrivals,cpu};
  })()`);
  await writeFile(join(dir,'report.json'),JSON.stringify(report,null,2));
  assert.equal(report.maps,report.expected,'all expected body maps uploaded');
+ assert.equal(report.skyLoaded,report.packed,'full-sky cube readiness matches the installed pack');
  assert.ok(!report.deviceLost,'device stayed available');
  if(report.packed)assert.ok(report.stars>0,'catalogue reached the GPU');
  const image=await capture(browser,join(dir,'saturn.png'),width,height);
