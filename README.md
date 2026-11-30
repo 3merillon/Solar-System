@@ -16,11 +16,6 @@ programs and takes a while; later visits start faster.
 Free and open source: Rust compiled to WebAssembly, drawing with WebGPU, built only on
 open data. This is version 2 of [Solar-System](#version-1); it replaces the WebGL2 app.
 
-Fly low to see brick, stone and timber façades, pitched roofs reflected in neighbouring
-windows, and contact shadows beneath grass and pebbles. In a 1080p High forest flight
-on an RTX 3080, median GPU frame time fell from 23.0 to 20.9 ms.
-[Rendering notes, screenshots and benchmarks](docs/FLIGHT-RENDERING-2026-11-30.md)
-
 ## What you can do
 
 - **Fly anywhere, without a cut.** One camera goes from a few metres over the ground to
