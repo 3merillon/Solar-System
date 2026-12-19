@@ -444,6 +444,18 @@ await t('tile cache: concurrent requests share one fetch; cancel aborts only whe
  const hit=await c.request('k','E',1,load);ok(loads===2&&hit.ok===1,'served from the cache');
  c.release('nobody');
 });
+await t('tile cache: a tile stored again after a late cancelled load is counted once',async()=>{
+ const c=cachem.createTileCache({budgetBytes:300,sizeOf:()=>100});
+ // Cancelling comes too late once the tile is being decoded: its promise still resolves.
+ const late=()=>{let res;const promise=new Promise(r=>res=r);return {promise,res,cancel(){},setPriority(){}};};
+ const a=late(),b=late();
+ const p1=c.request('k','A',0,()=>a);c.release('A');
+ const p2=c.request('k','B',0,()=>b);
+ a.res({n:1});b.res({n:2});await p1;await p2;
+ ok(c.stats().entries===1&&c.stats().bytes===100,JSON.stringify(c.stats()));
+ for(const k of ['x','y'])await c.request(k,'C',0,()=>{const h=handle();h.res({k});return h;});
+ ok(c.stats().evictions===0&&c.get('k')?.n===2,'three tiles fit the budget: '+JSON.stringify(c.stats()));
+});
 
 // ---------------------------------------------------------------- scheduler
 function fakeNet(){
