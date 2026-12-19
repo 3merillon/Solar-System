@@ -8,6 +8,8 @@ export function createTileCache({budgetBytes=128*1024*1024,sizeOf=tileBytes}={})
  let bytes=0;const stat={hits:0,misses:0,shared:0,evictions:0,negativeHits:0,aborted:0};
  function evict(key){for(const [k,e] of lru){if(bytes<=budgetBytes||k===key)break;lru.delete(k);bytes-=e.size;stat.evictions++;}}
  function store(key,tile){
+  // A cancelled load that was already decoding may have stored this key first.
+  const old=lru.get(key);if(old){lru.delete(key);bytes-=old.size;}
   const size=sizeOf(tile);lru.set(key,{tile,size});bytes+=size;evict(key);
  }
  // A tile in the cache grew.
